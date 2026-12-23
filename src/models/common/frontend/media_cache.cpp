@@ -244,7 +244,8 @@ struct MediaPreprocessCache::Impl {
         PreparedMediaPayload* payload = nullptr;
         try {
             payload                     = new PreparedMediaPayload();
-            payload->patches            = std::make_unique<std::uint16_t[]>(elements);
+            // Every frontend writes all elements of its item.
+            payload->patches = std::make_unique_for_overwrite<std::uint16_t[]>(elements);
             payload->patch_elements     = elements;
             payload->features_per_patch = features_per_patch;
         } catch (...) {
