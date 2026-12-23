@@ -1228,7 +1228,10 @@ ProcessedInput Processor::process_tokens(TokenPrompt prompt, const PreparationCo
         return models::frontend::MediaCacheKey{.digest   = expected[index].content_digest,
                                                .modality = models::frontend::Modality::Image};
     };
-    // Look up what must already be here first, so that a missing image starts no work.
+    // Cached payloads count against the live bytes that the permits share out, so they too are held
+    // only with one. Look them up before any other work, so that a missing image starts none.
+    models::frontend::MediaPreparationPermit request_permit =
+        media_cache_->acquire_request(control);
     std::string missing;
     for (std::size_t index = 0; index < prompt.images.size(); ++index) {
         if (!prompt.images[index].rgb.empty()) { continue; }
@@ -1242,8 +1245,6 @@ ProcessedInput Processor::process_tokens(TokenPrompt prompt, const PreparationCo
         throw ProcessorError(ProcessorErrorKind::MissingMedia,
                              "pixels are needed for these images: " + missing);
     }
-    models::frontend::MediaPreparationPermit request_permit =
-        media_cache_->acquire_request(control);
     std::atomic<bool> stop_preparation{false};
     const PreparationControl worker_control{
         .deadline     = control.deadline,
@@ -1277,15 +1278,6 @@ ProcessedInput Processor::process_tokens(TokenPrompt prompt, const PreparationCo
     CollectedMedia media = collect_media(std::span(pending_items).first(started), preparation_error,
                                          stop_preparation, *media_cache_, options_, control, stats);
     request_permit.reset();
-    for (std::size_t index = 0; index < expected.size(); ++index) {
-        const models::frontend::VisionGrid& held = media.items[index].grid;
-        if (held.height != expected[index].grid.height ||
-            held.width != expected[index].grid.width) {
-            throw ProcessorError(ProcessorErrorKind::InvalidMedia,
-                                 "image id " + prompt.images[index].id +
-                                     " already names an image of another size");
-        }
-    }
     stats.media_preprocess_seconds =
         std::chrono::duration<double>(Clock::now() - media_phase_started).count();
     output.media_payloads = std::move(media.payloads);
