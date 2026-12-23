@@ -110,6 +110,8 @@ void configure_http_server_socket(socket_t socket) noexcept {
     const int enabled = 1;
     // Reuse closed connections' addresses while keeping the active listener exclusive.
     set_socket_option(socket, SOL_SOCKET, SO_REUSEADDR, enabled);
+    // Each stream event is one small write that must not wait for the previous acknowledgement.
+    set_socket_option(socket, IPPROTO_TCP, TCP_NODELAY, enabled);
     set_socket_option(socket, SOL_SOCKET, SO_KEEPALIVE, enabled);
     set_socket_option(socket, IPPROTO_TCP, TCP_KEEPIDLE, kKeepAliveIdleSeconds);
     set_socket_option(socket, IPPROTO_TCP, TCP_KEEPINTVL, kKeepAliveIntervalSeconds);

@@ -238,6 +238,8 @@ int test_inherited_socket_liveness() {
 
     failures += check(socket_option_equals(accepted.get(), SOL_SOCKET, SO_KEEPALIVE, 1),
                       "accepted HTTP socket did not inherit SO_KEEPALIVE");
+    failures += check(socket_option_equals(accepted.get(), IPPROTO_TCP, TCP_NODELAY, 1),
+                      "accepted HTTP socket did not inherit TCP_NODELAY");
     failures += check(socket_option_equals(accepted.get(), IPPROTO_TCP, TCP_KEEPIDLE, 10),
                       "accepted HTTP socket did not inherit TCP_KEEPIDLE");
     failures += check(socket_option_equals(accepted.get(), IPPROTO_TCP, TCP_KEEPINTVL, 3),
