@@ -78,10 +78,9 @@ private:
 
     void register_routes();
     void register_monitor_routes();
-    void handle_chat_completions(const httplib::Request& req, httplib::Response& res);
-    void handle_serialized_chat(const httplib::Request& req, httplib::Response& res);
-    void complete_chat(const httplib::Request& req, httplib::Response& res,
-                       const OpenAIChatRequest& request, const char* protocol);
+    using OpenAIChatParser = OpenAIChatRequest (*)(const RequestJson&, const RequestLimits&);
+    void handle_chat(const httplib::Request& req, httplib::Response& res, OpenAIChatParser parse,
+                     const char* protocol);
     void handle_messages(const httplib::Request& req, httplib::Response& res);
     void handle_count_tokens(const httplib::Request& req, httplib::Response& res);
     void handle_responses(const httplib::Request& req, httplib::Response& res);

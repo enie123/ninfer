@@ -183,8 +183,8 @@ void check_token_ids(std::span<const TokenId> token_ids, const text::Tokenizer& 
     (void)checked_token_count(token_ids.size());
     for (const TokenId token : token_ids) {
         if (!tokenizer.is_valid_token(token)) {
-            throw std::out_of_range("prompt token is outside the checkpoint vocabulary: " +
-                                    std::to_string(token));
+            throw std::invalid_argument("prompt token is outside the checkpoint vocabulary: " +
+                                        std::to_string(token));
         }
     }
 }

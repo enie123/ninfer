@@ -500,9 +500,6 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
     } catch (const std::invalid_argument& exception) {
         throw_invalid_input(exception, "invalid_prompt",
                             request.serialized_prompt ? "prompt" : "messages");
-    } catch (const std::out_of_range& exception) {
-        if (!request.serialized_prompt) { throw; }
-        throw_invalid_input(exception, "invalid_prompt", "prompt"); // an unknown token
     }
     return prepared;
 }

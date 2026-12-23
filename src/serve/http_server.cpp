@@ -450,11 +450,12 @@ void HttpServer::register_routes() {
     });
     server_.Post("/v1/chat/completions",
                  [this](const httplib::Request& req, httplib::Response& res) {
-                     handle_chat_completions(req, res);
+                     handle_chat(req, res, parse_chat_completion_request,
+                                 "openai_chat_completions");
                  });
     server_.Post("/v1/chat/serialized",
                  [this](const httplib::Request& req, httplib::Response& res) {
-                     handle_serialized_chat(req, res);
+                     handle_chat(req, res, parse_serialized_chat_request, "serialized_chat");
                  });
     server_.Post("/v1/responses", [this](const httplib::Request& req, httplib::Response& res) {
         handle_responses(req, res);

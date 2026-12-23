@@ -22,28 +22,16 @@ std::string sse_error_event(const ApiError& error) {
 
 } // namespace
 
-void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::Response& res) {
+void HttpServer::handle_chat(const httplib::Request& req, httplib::Response& res,
+                             OpenAIChatParser parse, const char* protocol) {
     OpenAIChatRequest request;
     try {
         RequestLimits limits;
         limits.default_max_tokens = options_.launch.generation.max_tokens;
-        request                   = parse_chat_completion_request(parse_json_body(req), limits);
+        request                   = parse(parse_json_body(req), limits);
         validate_openai_model(request.model, public_model_id_);
-    } catch (const ApiException& exception) {
-        write_openai_error(res, exception.error());
-        return;
-    }
-    complete_chat(req, res, request, "openai_chat_completions");
-}
-
-void HttpServer::handle_serialized_chat(const httplib::Request& req, httplib::Response& res) {
-    OpenAIChatRequest request;
-    try {
-        RequestLimits limits;
-        limits.default_max_tokens = options_.launch.generation.max_tokens;
-        request                   = parse_serialized_chat_request(parse_json_body(req), limits);
-        validate_openai_model(request.model, public_model_id_);
-        if (request.generation.serialized_prompt->has_shared_pixels() &&
+        const auto& serialized = request.generation.serialized_prompt;
+        if (serialized && serialized->has_shared_pixels() &&
             !is_loopback_address(req.remote_addr)) {
             throw ApiException(
                 ApiError{.status  = 403,
@@ -55,11 +43,6 @@ void HttpServer::handle_serialized_chat(const httplib::Request& req, httplib::Re
         write_openai_error(res, exception.error());
         return;
     }
-    complete_chat(req, res, request, "serialized_chat");
-}
-
-void HttpServer::complete_chat(const httplib::Request& req, httplib::Response& res,
-                               const OpenAIChatRequest& request, const char* protocol) {
     const std::uint64_t req_id = ++request_seq_;
     RequestLogMetadata metadata{.http_request_id        = res.get_header_value("x-request-id"),
                                 .model                  = request.model,

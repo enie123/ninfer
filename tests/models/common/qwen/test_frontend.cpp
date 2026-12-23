@@ -1634,8 +1634,14 @@ int test_token_prompt_validation() {
     failures += check(kind_of([](auto& prompt) {
                           prompt.images[0].width = 96;
                           prompt.images[0].rgb.clear();
-                      }) == Kind::InvalidMedia,
-                      "one id was accepted for images of two sizes");
+                      }) == Kind::MissingMedia,
+                      "one id was taken for the same image at another size");
+    failures += check(throws_invalid_argument([&] {
+                          auto prompt         = valid();
+                          prompt.token_ids[0] = -1;
+                          (void)frontend.prepare_tokens(std::move(prompt));
+                      }),
+                      "an unknown token was not an invalid argument");
     const auto rejects_boundary = [&](ninfer::TokenPromptBoundary boundary) {
         auto prompt             = valid();
         prompt.cache_boundaries = {boundary};

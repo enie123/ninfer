@@ -751,9 +751,11 @@ models::frontend::VisionItem token_image_item(const TokenPromptImage& image,
         reject("does not have width x height x 3 bytes of pixels");
     }
     models::frontend::VisionItem item;
-    item.modality       = models::frontend::Modality::Image;
-    item.grid           = {1, height / kPatch, width / kPatch};
-    item.content_digest = models::frontend::sha256("ninfer image id:" + image.id);
+    item.modality = models::frontend::Modality::Image;
+    item.grid     = {1, height / kPatch, width / kPatch};
+    // The size belongs to the name: one id at two sizes names two images.
+    item.content_digest = models::frontend::sha256("ninfer image " + std::to_string(width) + "x" +
+                                                   std::to_string(height) + ":" + image.id);
     return item;
 }
 
