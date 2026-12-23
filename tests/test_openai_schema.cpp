@@ -980,6 +980,86 @@ int test_stream_observations() {
     return failures;
 }
 
+int test_serialized_prompt() {
+    const Json body = Json::parse(R"({"model":"qwen","stream":true,"max_tokens":9,"top_k":20,
+        "starts_in_reasoning":true,"structured_outputs":{"grammar":"root ::= \"a\""},
+        "prompt":["ab",{"type":"cache_boundary"},[7,8],
+          {"type":"image","id":"x","width":64,"height":32,
+           "pixels":{"shared_memory":"ninfer-t","offset":5}},
+          {"type":"cache_boundary"},"c",{"type":"image","id":"y","width":32,"height":32},"d"]})");
+    const OpenAIChatRequest request     = parse_serialized_chat_request(body, limits());
+    const GenerationRequest& generation = request.generation;
+    int failures = check(request.stream && request.return_token_ids && generation.max_tokens == 9 &&
+                             generation.sampling.top_k == 20 && generation.constraint.has_value() &&
+                             generation.media_item_count() == 2 &&
+                             generation.serialized_prompt->has_shared_pixels(),
+                         "serialized request lost a field");
+    std::size_t bytes = 0;
+    const auto prompt = to_token_prompt(
+        *generation.serialized_prompt,
+        [](std::string_view text) {
+            return std::vector<ninfer::TokenId>(text.begin(), text.end());
+        },
+        [&](const SharedPixels& pixels, std::size_t size) {
+            bytes = pixels.object == "ninfer-t" && pixels.offset == 5 ? size : 0;
+            return std::vector<std::uint8_t>(size);
+        });
+    failures += check(prompt.token_ids == std::vector<ninfer::TokenId>{'a', 'b', 7, 8, 'c', 'd'} &&
+                          prompt.starts_in_reasoning,
+                      "serialized parts were not joined in order");
+    failures += check(prompt.images.size() == 2 && prompt.images[0].id == "x" &&
+                          prompt.images[0].before_token == 4 && bytes == 64 * 32 * 3 &&
+                          prompt.images[0].rgb.size() == bytes && prompt.images[1].id == "y" &&
+                          prompt.images[1].before_token == 5 && prompt.images[1].rgb.empty(),
+                      "serialized images lost their place or their pixels");
+    failures +=
+        check(prompt.cache_boundaries.size() == 2 && prompt.cache_boundaries[0].tokens == 2 &&
+                  prompt.cache_boundaries[0].images == 0 &&
+                  prompt.cache_boundaries[1].tokens == 4 && prompt.cache_boundaries[1].images == 1,
+              "serialized cache boundaries are at the wrong place");
+
+    const auto rejects = [&](const char* part) {
+        Json changed      = body;
+        changed["prompt"] = Json::array({"a", Json::parse(part)});
+        return api_error([&] { (void)parse_serialized_chat_request(changed, limits()); }).param ==
+               "prompt.1";
+    };
+    failures += check(
+        rejects("[-1]") && rejects("[1.5]") && rejects("[2147483648]") && rejects("null") &&
+            rejects(R"({"type":"video"})") &&
+            rejects(R"({"type":"image","id":"","width":32,"height":32})") &&
+            rejects(R"({"type":"image","id":"x","width":-32,"height":32})") &&
+            rejects(R"({"type":"image","id":"x","width":32,"height":65536})") &&
+            rejects(R"({"type":"image","id":"x","width":32,"height":32,"pixels":{"offset":0}})"),
+        "an invalid prompt part was accepted");
+    Json empty      = body;
+    empty["prompt"] = Json::array();
+    failures += check(
+        api_error([&] { (void)parse_serialized_chat_request(empty, limits()); }).param == "prompt",
+        "an empty prompt was accepted");
+
+    GenerationOutcome outcome   = sample_outcome();
+    outcome.generated_token_ids = {4, 5, 6};
+    OpenAIChatStream stream(identity(), false, false, false, true);
+    (void)stream.start();
+    const auto events = stream.finish(outcome);
+    const Json last   = parse_sse(events[events.size() - 2]);
+    failures += check(last["choices"][0]["finish_reason"] == "stop" &&
+                          last["choices"][0]["token_ids"] == Json::array({4, 5, 6}),
+                      "the stream does not end with the generated tokens");
+    const Json aggregate = Json::parse(make_chat_completion_response(identity(), outcome, true));
+    failures += check(
+        aggregate["choices"][0]["token_ids"] == Json::array({4, 5, 6}) &&
+            !Json::parse(make_chat_completion_response(identity(), outcome))["choices"][0].contains(
+                "token_ids"),
+        "token_ids must be in the response only when asked for");
+    const ApiError missing = request_error_to_api_error(
+        ninfer::RequestError(ninfer::RequestErrorKind::MissingMedia, "x"));
+    failures += check(missing.status == 409 && missing.code == "missing_image",
+                      "missing pixels have no error of their own");
+    return failures;
+}
+
 int test_common_objects() {
     int failures      = 0;
     const Json models = Json::parse(make_models_list("qwen", 7, 240000));
@@ -1011,6 +1091,7 @@ int main() {
     failures += test_aggregate_response();
     failures += test_stream_response();
     failures += test_stream_observations();
+    failures += test_serialized_prompt();
     failures += test_common_objects();
     if (failures == 0) { std::cout << "OpenAI Chat protocol tests passed\n"; }
     return failures == 0 ? 0 : 1;

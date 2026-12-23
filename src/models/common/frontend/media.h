@@ -45,8 +45,9 @@ struct VisionItem {
     VisionGrid grid;
     std::size_t patch_begin = 0;
     std::size_t patch_count = 0;
-    // SHA-256 of the owned encoded media bytes. Grid/modality/span identity is carried
-    // separately so this digest binds the content without retaining the request payload.
+    // SHA-256 of the owned encoded media bytes, or of the caller's id for a TokenPromptImage.
+    // Grid/modality/span identity is carried separately so this digest binds the content without
+    // retaining the request payload.
     std::array<std::uint8_t, 32> content_digest{};
     std::vector<double> timestamps;
     std::vector<TokenSpan> token_spans;

@@ -55,6 +55,8 @@ public:
                                              const PreparationControl& control = {}) const;
     [[nodiscard]] PreparedPrompt prepare_tokens(std::vector<TokenId> token_ids,
                                                 bool allow_prefix_identity = true) const;
+    [[nodiscard]] PreparedPrompt prepare_tokens(TokenPrompt prompt,
+                                                const PreparationControl& control = {}) const;
     [[nodiscard]] std::vector<TokenId> tokenize_text(std::string_view text) const;
     [[nodiscard]] MediaCacheSummary media_cache_summary() const;
     [[nodiscard]] models::frontend::OutputSession

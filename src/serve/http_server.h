@@ -2,6 +2,7 @@
 
 #include "serve/generation_service.h"
 #include "serve/metrics.h"
+#include "serve/openai_chat.h"
 #include "serve/operational_log.h"
 #include "serve/openai_responses_store.h"
 #include "serve/request_log.h"
@@ -78,6 +79,9 @@ private:
     void register_routes();
     void register_monitor_routes();
     void handle_chat_completions(const httplib::Request& req, httplib::Response& res);
+    void handle_serialized_chat(const httplib::Request& req, httplib::Response& res);
+    void complete_chat(const httplib::Request& req, httplib::Response& res,
+                       const OpenAIChatRequest& request, const char* protocol);
     void handle_messages(const httplib::Request& req, httplib::Response& res);
     void handle_count_tokens(const httplib::Request& req, httplib::Response& res);
     void handle_responses(const httplib::Request& req, httplib::Response& res);

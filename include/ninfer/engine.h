@@ -87,6 +87,10 @@ public:
     [[nodiscard]] PreparedPrompt prepare_tokens(std::vector<TokenId> token_ids,
                                                 bool allow_prefix_identity = true) const;
 
+    // A serialized conversation with images. Supported by models with the Qwen Vision frontend.
+    [[nodiscard]] PreparedPrompt prepare_tokens(TokenPrompt prompt,
+                                                const PreparationControl& control = {}) const;
+
     // Artifact-tokenizer raw-text encoding. No chat template or implicit special token is added.
     [[nodiscard]] std::vector<TokenId> tokenize_text(std::string_view text) const;
 

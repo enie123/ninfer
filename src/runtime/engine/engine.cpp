@@ -325,6 +325,27 @@ PreparedPrompt Engine::prepare_tokens(std::vector<TokenId> token_ids,
     return PreparedPrompt(std::move(prepared));
 }
 
+PreparedPrompt Engine::prepare_tokens(TokenPrompt prompt, const PreparationControl& control) const {
+    nvtx::ScopedRange prepare_range(nvtx::Name::FrontendPrepare, nvtx::Category::Runtime,
+                                    static_cast<std::uint64_t>(prompt.token_ids.size()));
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    auto prepared = std::visit(
+        [&](const auto& instance) -> std::unique_ptr<PreparedPrompt::Impl> {
+            if constexpr (requires {
+                              instance->frontend.prepare_tokens(std::move(prompt), control);
+                          }) {
+                auto value = instance->frontend.prepare_tokens(std::move(prompt), control);
+                return std::make_unique<PreparedPrompt::Impl>(instance->frontend, std::move(value));
+            } else {
+                throw std::invalid_argument("this model does not take token prompts with images");
+            }
+        },
+        impl_->active);
+    if (prepared->summary.prompt_tokens > impl_->options.max_context)
+        throw std::logic_error("target Frontend admitted a token prompt beyond Engine capacity");
+    return PreparedPrompt(std::move(prepared));
+}
+
 std::vector<TokenId> Engine::tokenize_text(std::string_view text) const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     return std::visit([&](const auto& instance) { return instance->frontend.tokenize_text(text); },

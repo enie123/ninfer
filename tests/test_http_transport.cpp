@@ -1,3 +1,4 @@
+#include "product/media_acquire/acquire.h"
 #include "serve/http_transport.h"
 #include "serve/request.h"
 
@@ -6,13 +7,17 @@
 #include <chrono>
 #include <iostream>
 #include <future>
+#include <limits>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 #if defined(__linux__)
 #    include <arpa/inet.h>
+#    include <fcntl.h>
 #    include <netinet/in.h>
 #    include <netinet/tcp.h>
+#    include <sys/mman.h>
 #    include <sys/socket.h>
 #    include <unistd.h>
 #endif
@@ -328,15 +333,56 @@ int test_listener_reuse() {
 }
 #endif
 
+int test_loopback_addresses() {
+    using ninfer::serve::is_loopback_address;
+    return check(is_loopback_address("127.0.0.1") && is_loopback_address("::1") &&
+                     is_loopback_address("::ffff:127.0.0.1"),
+                 "a local client was taken for a remote one") +
+           check(!is_loopback_address("192.168.1.27") && !is_loopback_address("::ffff:10.0.0.1") &&
+                     !is_loopback_address("fe80::1") && !is_loopback_address(""),
+                 "a remote client was taken for a local one");
+}
+
+#if defined(__linux__)
+int test_shared_memory() {
+    using ninfer::product::media_acquire::read_shared_memory;
+    const std::string object = "ninfer-test-" + std::to_string(::getpid());
+    const std::string path   = "/" + object;
+    const int file           = ::shm_open(path.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+    if (file < 0) { return check(false, "failed to create a shared memory object"); }
+    const bool written = ::write(file, "0123456789", 10) == 10;
+    ::close(file);
+    const auto rejects = [](const std::string& name, std::size_t offset, std::size_t size) {
+        try {
+            (void)read_shared_memory(name, offset, size);
+        } catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    int failures = check(written && read_shared_memory(object, 3, 4) ==
+                                        std::vector<std::uint8_t>{'3', '4', '5', '6'},
+                         "shared memory was not read at its offset");
+    failures += check(rejects(object, 3, 8) && rejects(object, 11, 0) &&
+                          rejects(object, std::numeric_limits<std::size_t>::max(), 2),
+                      "a read beyond the shared memory object was accepted");
+    failures += check(rejects("ninfer-", 0, 1) && rejects("other", 0, 1) &&
+                          rejects("ninfer-../" + object, 0, 1) && rejects(path, 0, 1) &&
+                          rejects(object + "-missing", 0, 1),
+                      "a name that is not ours was opened");
+    ::shm_unlink(path.c_str());
+    return failures;
+}
+#endif
+
 } // namespace
 
 int main() {
     int failures = test_sse_transport() + test_sse_response_headers() +
                    test_prompt_json_member_order() + test_schema_number_precision() +
-                   test_task_queue();
+                   test_task_queue() + test_loopback_addresses();
 #if defined(__linux__)
     failures += test_inherited_socket_liveness();
     failures += test_listener_reuse();
+    failures += test_shared_memory();
 #endif
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;

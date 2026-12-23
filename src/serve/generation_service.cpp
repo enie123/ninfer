@@ -127,6 +127,10 @@ ApiError request_error_to_api_error(const ninfer::RequestError& exception,
         error.status = 400;
         error.code   = "invalid_media";
         break;
+    case ninfer::RequestErrorKind::MissingMedia:
+        error.status = 409;
+        error.code   = "missing_image";
+        break;
     case ninfer::RequestErrorKind::Overloaded:
         error.param.clear();
         error.status = 429;
@@ -192,10 +196,11 @@ using Clock = std::chrono::steady_clock;
     throw ApiException(std::move(error));
 }
 
-[[noreturn]] void throw_invalid_input(const std::exception& exception, const char* code) {
+[[noreturn]] void throw_invalid_input(const std::exception& exception, const char* code,
+                                      const char* param = "messages") {
     ApiError error;
     error.status  = 400;
-    error.param   = "messages";
+    error.param   = param;
     error.code    = code;
     error.message = exception.what();
     throw ApiException(std::move(error));
@@ -258,6 +263,16 @@ throw_request_error(const ninfer::RequestError& exception,
                     std::string_view constraint_param               = "structured_outputs.grammar",
                     std::span<const std::string> tool_schema_params = {}) {
     throw ApiException(request_error_to_api_error(exception, constraint_param, tool_schema_params));
+}
+
+std::vector<std::uint8_t> acquire_pixels(const SharedPixels& pixels, std::size_t size,
+                                         std::size_t& remaining_bytes) {
+    if (size > remaining_bytes) {
+        throw_request_error(ninfer::RequestError(RequestErrorKind::MediaBudgetExceeded,
+                                                 "request media exceeds aggregate byte limit"));
+    }
+    remaining_bytes -= size;
+    return ninfer::product::media_acquire::read_shared_memory(pixels.object, pixels.offset, size);
 }
 
 void check_preparation_control(Clock::time_point deadline,
@@ -416,29 +431,45 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
         const auto acquisition_started = Clock::now();
         std::size_t remaining_media_bytes =
             std::min(options_.max_request_bytes, ninfer::kMaximumPromptMediaBytes);
-        ninfer::PromptInput input =
-            to_prompt_input(request, semantics, [&](const ContentPart& part) {
-                return acquire_media(part, prepared.lifetime->deadline, is_cancelled,
-                                     remaining_media_bytes);
-            });
-        std::vector<PromptCacheMarker> protocol_markers = std::move(input.context_cache.markers);
-        const bool protocol_allows_engine_automatic =
-            input.context_cache.allow_engine_automatic_shared_prefixes;
-        input.context_cache = std::move(context_cache);
-        input.context_cache.markers.insert(input.context_cache.markers.end(),
-                                           std::make_move_iterator(protocol_markers.begin()),
-                                           std::make_move_iterator(protocol_markers.end()));
-        input.context_cache.allow_engine_automatic_shared_prefixes =
-            input.context_cache.allow_engine_automatic_shared_prefixes &&
-            protocol_allows_engine_automatic;
-        prepared.acquisition_seconds =
-            std::chrono::duration<double>(Clock::now() - acquisition_started).count();
-        check_preparation_control(prepared.lifetime->deadline, is_cancelled);
         const PreparationControl control{
             .deadline     = prepared.lifetime->deadline,
             .cancellation = CancellationView(is_cancelled),
         };
-        ninfer::PreparedPrompt prompt = engine_->prepare(std::move(input), control);
+        const auto acquired = [&] {
+            prepared.acquisition_seconds =
+                std::chrono::duration<double>(Clock::now() - acquisition_started).count();
+            check_preparation_control(prepared.lifetime->deadline, is_cancelled);
+        };
+        ninfer::PreparedPrompt prompt;
+        if (request.serialized_prompt) {
+            ninfer::TokenPrompt input = to_token_prompt(
+                *request.serialized_prompt,
+                [&](std::string_view text) { return engine_->tokenize_text(text); },
+                [&](const SharedPixels& pixels, std::size_t size) {
+                    return acquire_pixels(pixels, size, remaining_media_bytes);
+                });
+            acquired();
+            prompt = engine_->prepare_tokens(std::move(input), control);
+        } else {
+            ninfer::PromptInput input =
+                to_prompt_input(request, semantics, [&](const ContentPart& part) {
+                    return acquire_media(part, prepared.lifetime->deadline, is_cancelled,
+                                         remaining_media_bytes);
+                });
+            std::vector<PromptCacheMarker> protocol_markers =
+                std::move(input.context_cache.markers);
+            const bool protocol_allows_engine_automatic =
+                input.context_cache.allow_engine_automatic_shared_prefixes;
+            input.context_cache = std::move(context_cache);
+            input.context_cache.markers.insert(input.context_cache.markers.end(),
+                                               std::make_move_iterator(protocol_markers.begin()),
+                                               std::make_move_iterator(protocol_markers.end()));
+            input.context_cache.allow_engine_automatic_shared_prefixes =
+                input.context_cache.allow_engine_automatic_shared_prefixes &&
+                protocol_allows_engine_automatic;
+            acquired();
+            prompt = engine_->prepare(std::move(input), control);
+        }
         check_preparation_control(prepared.lifetime->deadline, is_cancelled);
         prepared.enable_thinking = prompt.summary().thinking_enabled;
         if (!prepared.enable_thinking) { prepared.thinking_budget.reset(); }
@@ -462,9 +493,16 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
                                               std::move(observation), prepared.lifetime->deadline);
         prepared.sampling   = prepared.generation.resolved_sampling();
     } catch (const ApiException&) { throw; } catch (const ninfer::RequestError& exception) {
-        throw_request_error(exception, request.constraint_param, prepared.tool_schema_params);
+        ApiError error = request_error_to_api_error(exception, request.constraint_param,
+                                                    prepared.tool_schema_params);
+        if (request.serialized_prompt && error.param == "messages") { error.param = "prompt"; }
+        throw ApiException(std::move(error));
     } catch (const std::invalid_argument& exception) {
-        throw_invalid_input(exception, "invalid_prompt");
+        throw_invalid_input(exception, "invalid_prompt",
+                            request.serialized_prompt ? "prompt" : "messages");
+    } catch (const std::out_of_range& exception) {
+        if (!request.serialized_prompt) { throw; }
+        throw_invalid_input(exception, "invalid_prompt", "prompt"); // an unknown token
     }
     return prepared;
 }

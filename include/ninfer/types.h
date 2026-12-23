@@ -552,6 +552,39 @@ struct PromptInput {
     ContextCacheHints context_cache;
 };
 
+// An image of a TokenPrompt, already at the size the model sees.
+struct TokenPromptImage {
+    // Names these pixels for the lifetime of the Engine. Prepared pixels are found by it and
+    // prompts that contain it share their prefix, so one id must never stand for two images.
+    std::string id;
+    // Must be a size that the model's image preprocessing keeps unchanged.
+    std::uint32_t width  = 0;
+    std::uint32_t height = 0;
+    // Index into TokenPrompt::token_ids of the token that follows the image.
+    std::size_t before_token = 0;
+    // Interleaved 8-bit RGB rows. May be empty while the Engine still holds the prepared pixels
+    // of this id; RequestErrorKind::MissingMedia reports that it does not.
+    std::vector<std::uint8_t> rgb;
+};
+
+// A prefix of a TokenPrompt: its first tokens and its first images.
+struct TokenPromptBoundary {
+    std::size_t tokens = 0;
+    std::size_t images = 0;
+};
+
+// A prompt that its caller has already serialized. No chat template is applied.
+struct TokenPrompt {
+    // Everything except the image placeholder tokens, which preparation inserts.
+    std::vector<TokenId> token_ids;
+    // In prompt order.
+    std::vector<TokenPromptImage> images;
+    // Prefixes whose context state is worth keeping, at most kMaximumExplicitPromptCacheMarkers.
+    std::vector<TokenPromptBoundary> cache_boundaries;
+    // The prompt ends inside the model's reasoning: output starts on the reasoning channel.
+    bool starts_in_reasoning = false;
+};
+
 enum class RequestErrorKind : std::uint8_t {
     ConflictingPromptOptions,
     UnsupportedPromptContinuation,
@@ -569,6 +602,7 @@ enum class RequestErrorKind : std::uint8_t {
     ThinkingBudgetCapacityInsufficient,
     MediaBudgetExceeded,
     InvalidMedia,
+    MissingMedia,
     Overloaded,
     QueueTimeout,
     Cancelled,

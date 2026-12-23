@@ -30,6 +30,12 @@ ninfer::PromptInput to_prompt_input(const GenerationRequest& req,
                                     const PromptOptionInputs& semantics,
                                     const MediaAcquirer& acquire_media);
 
+using TextTokenizer = std::function<std::vector<ninfer::TokenId>(std::string_view)>;
+using PixelReader   = std::function<std::vector<std::uint8_t>(const SharedPixels&, std::size_t)>;
+
+ninfer::TokenPrompt to_token_prompt(const SerializedPrompt& serialized,
+                                    const TextTokenizer& tokenize, const PixelReader& read_pixels);
+
 // Build public request options (output budget, thinking, stop policy, sampler). The
 // sampler is resolved from the request's SamplingParams over the server defaults;
 // Explicit request fields override startup defaults, including temperature. Prefix-reuse

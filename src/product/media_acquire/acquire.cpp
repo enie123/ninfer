@@ -3,11 +3,16 @@
 #include <curl/curl.h>
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netdb.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <chrono>
 #include <cstdint>
@@ -357,6 +362,51 @@ std::vector<std::uint8_t> acquire_bytes(const Source& source, const Policy& poli
         return bytes;
     }
     return read_path(source, policy);
+}
+
+std::vector<std::uint8_t> read_shared_memory(const std::string& object, std::size_t offset,
+                                             std::size_t size) {
+    constexpr std::string_view prefix = "ninfer-";
+    const bool valid_name = object.starts_with(prefix) && object.size() > prefix.size() &&
+                            object.size() <= 128 &&
+                            std::all_of(object.begin(), object.end(), [](char c) {
+                                return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                                       (c >= '0' && c <= '9') || c == '-' || c == '_';
+                            });
+    if (!valid_name) {
+        throw std::invalid_argument("a shared memory object must be called ninfer-[A-Za-z0-9_-]+");
+    }
+
+    struct Descriptor {
+        int value;
+
+        ~Descriptor() {
+            if (value >= 0) { ::close(value); }
+        }
+    };
+
+    const Descriptor file{::shm_open(("/" + object).c_str(), O_RDONLY, 0)};
+    struct stat status{};
+    if (file.value < 0 || ::fstat(file.value, &status) != 0 || !S_ISREG(status.st_mode) ||
+        status.st_uid != ::geteuid()) {
+        throw std::invalid_argument("shared memory object " + object +
+                                    " does not exist or belongs to another user");
+    }
+    const auto available = static_cast<std::size_t>(status.st_size);
+    if (offset > available || size > available - offset) {
+        throw std::invalid_argument("shared memory object " + object + " is too small");
+    }
+    std::vector<std::uint8_t> bytes(size);
+    for (std::size_t done = 0; done < size;) {
+        const ssize_t count = ::pread(file.value, bytes.data() + done, size - done,
+                                      static_cast<off_t>(offset + done));
+        if (count < 0 && errno == EINTR) { continue; }
+        if (count <= 0) {
+            throw std::invalid_argument("shared memory object " + object + " could not be read");
+        }
+        done += static_cast<std::size_t>(count);
+    }
+    return bytes;
 }
 
 } // namespace ninfer::product::media_acquire

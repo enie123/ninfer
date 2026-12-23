@@ -46,4 +46,10 @@ struct Policy {
 
 std::vector<std::uint8_t> acquire_bytes(const Source& source, const Policy& policy = {});
 
+// Copies bytes out of a POSIX shared memory object. A client chooses the name, so only objects
+// of this process's user that are called ninfer-[A-Za-z0-9_-]+ are opened. The object is read
+// rather than mapped: its owner may shrink it at any time.
+std::vector<std::uint8_t> read_shared_memory(const std::string& object, std::size_t offset,
+                                             std::size_t size);
+
 } // namespace ninfer::product::media_acquire

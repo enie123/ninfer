@@ -54,6 +54,8 @@ fi::CompiledChatTemplate compile_chat_template(const FrontendResources& resource
         throw RequestError(RequestErrorKind::ContextLengthExceeded, error.what());
     case fi::ProcessorErrorKind::InvalidMedia:
         throw RequestError(RequestErrorKind::InvalidMedia, error.what());
+    case fi::ProcessorErrorKind::MissingMedia:
+        throw RequestError(RequestErrorKind::MissingMedia, error.what());
     }
     throw std::logic_error("unknown Qwen processor error kind");
 }
@@ -147,6 +149,44 @@ void assign_text_positions(PreparedPromptData& prompt) {
         }
     }
     prompt.rope_delta = 0;
+}
+
+void take_media_input(fi::ProcessedInput& processed, PreparedPromptData& result) {
+    result.token_ids                             = std::move(processed.input_ids);
+    result.token_types                           = std::move(processed.token_types);
+    result.positions                             = std::move(processed.positions);
+    result.rope_delta                            = processed.rope_delta;
+    result.media_payloads                        = std::move(processed.media_payloads);
+    result.vision_items                          = std::move(processed.vision_items);
+    result.prepare.media_items                   = processed.stats.media_items;
+    result.prepare.media_bytes                   = processed.stats.media_bytes;
+    result.prepare.raw_patches                   = processed.stats.raw_patches;
+    result.prepare.vision_tokens                 = processed.stats.vision_tokens;
+    result.prepare.attention_pairs               = processed.stats.attention_pairs;
+    result.prepare.patch_bytes                   = processed.stats.patch_bytes;
+    result.prepare.media_cache_hits              = processed.stats.media_cache_hits;
+    result.prepare.media_cache_misses            = processed.stats.media_cache_misses;
+    result.prepare.media_singleflight_waits      = processed.stats.media_singleflight_waits;
+    result.prepare.built_patch_bytes             = processed.stats.built_patch_bytes;
+    result.prepare.reused_patch_bytes            = processed.stats.reused_patch_bytes;
+    result.prepare.media_preprocess_seconds      = processed.stats.media_preprocess_seconds;
+    result.prepare.media_preprocess_work_seconds = processed.stats.media_preprocess_work_seconds;
+    result.prepare.tokenize_seconds              = processed.stats.tokenize_seconds;
+}
+
+void check_token_ids(std::span<const TokenId> token_ids, const text::Tokenizer& tokenizer,
+                     std::uint32_t max_context) {
+    if (token_ids.size() > max_context) {
+        throw RequestError(RequestErrorKind::ContextLengthExceeded,
+                           runtime::context_length_error_message(token_ids.size(), max_context));
+    }
+    (void)checked_token_count(token_ids.size());
+    for (const TokenId token : token_ids) {
+        if (!tokenizer.is_valid_token(token)) {
+            throw std::out_of_range("prompt token is outside the checkpoint vocabulary: " +
+                                    std::to_string(token));
+        }
+    }
 }
 
 std::optional<std::uint32_t> leading_instruction_boundary(std::span<const ChatRole> roles) {
@@ -376,30 +416,10 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
                 processor.process(std::move(messages), render_options(options, rendered_markers),
                                   control, impl_->max_context);
         } catch (const fi::ProcessorError& error) { throw_processor_error(error); }
-        result.token_ids.assign(processed.input_ids.begin(), processed.input_ids.end());
-        result.output.enable_thinking           = processed.enable_thinking;
-        result.output.starts_in_reasoning       = processed.starts_in_reasoning;
-        result.output.continuation_content      = std::move(processed.continuation_content);
-        result.token_types                      = std::move(processed.token_types);
-        result.positions                        = std::move(processed.positions);
-        result.rope_delta                       = processed.rope_delta;
-        result.media_payloads                   = std::move(processed.media_payloads);
-        result.vision_items                     = std::move(processed.vision_items);
-        result.prepare.media_items              = processed.stats.media_items;
-        result.prepare.media_bytes              = processed.stats.media_bytes;
-        result.prepare.raw_patches              = processed.stats.raw_patches;
-        result.prepare.vision_tokens            = processed.stats.vision_tokens;
-        result.prepare.attention_pairs          = processed.stats.attention_pairs;
-        result.prepare.patch_bytes              = processed.stats.patch_bytes;
-        result.prepare.media_cache_hits         = processed.stats.media_cache_hits;
-        result.prepare.media_cache_misses       = processed.stats.media_cache_misses;
-        result.prepare.media_singleflight_waits = processed.stats.media_singleflight_waits;
-        result.prepare.built_patch_bytes        = processed.stats.built_patch_bytes;
-        result.prepare.reused_patch_bytes       = processed.stats.reused_patch_bytes;
-        result.prepare.media_preprocess_seconds = processed.stats.media_preprocess_seconds;
-        result.prepare.media_preprocess_work_seconds =
-            processed.stats.media_preprocess_work_seconds;
-        result.prepare.tokenize_seconds    = processed.stats.tokenize_seconds;
+        result.output.enable_thinking      = processed.enable_thinking;
+        result.output.starts_in_reasoning  = processed.starts_in_reasoning;
+        result.output.continuation_content = std::move(processed.continuation_content);
+        take_media_input(processed, result);
         result.identity.rewrite_checkpoint = processed.rewrite_checkpoint;
         message_boundaries                 = std::move(processed.message_boundaries);
         cache_boundaries                   = std::move(processed.cache_boundaries);
@@ -472,18 +492,7 @@ MediaCacheSummary Frontend::media_cache_summary() const {
 PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> token_ids,
                                         bool allow_prefix_identity) const {
     const auto start = Clock::now();
-    if (token_ids.size() > impl_->max_context) {
-        throw RequestError(
-            RequestErrorKind::ContextLengthExceeded,
-            runtime::context_length_error_message(token_ids.size(), impl_->max_context));
-    }
-    (void)checked_token_count(token_ids.size());
-    for (const TokenId token : token_ids) {
-        if (!impl_->tokenizer->is_valid_token(token)) {
-            throw std::out_of_range("prompt token is outside the checkpoint vocabulary: " +
-                                    std::to_string(token));
-        }
-    }
+    check_token_ids(token_ids, *impl_->tokenizer, impl_->max_context);
     auto prepared              = std::make_unique<PreparedPromptData>();
     PreparedPromptData& result = *prepared;
     result.token_ids           = std::move(token_ids);
@@ -492,6 +501,57 @@ PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> token_ids,
     result.context_cache.update_session_index = false;
     result.prepare.seconds = std::chrono::duration<double>(Clock::now() - start).count();
     result.sampling        = impl_->sampling.thinking;
+    return PreparedPrompt(std::move(prepared));
+}
+
+PreparedPrompt Frontend::prepare_tokens(TokenPrompt prompt,
+                                        const PreparationControl& control) const {
+    models::frontend::check_preparation_control(control);
+    const auto start = Clock::now();
+    check_token_ids(prompt.token_ids, *impl_->tokenizer, impl_->max_context);
+    // The caller names its cache boundaries; none are derived from structure it did not describe.
+    ContextCacheHints hints;
+    hints.allow_engine_automatic_shared_prefixes = false;
+    hints.update_session_index                   = false;
+    hints.markers.resize(prompt.cache_boundaries.size());
+    if (hints.markers.size() > kMaximumExplicitPromptCacheMarkers) {
+        throw std::invalid_argument("TokenPrompt supports at most four cache boundaries");
+    }
+    std::vector<std::optional<std::uint32_t>> frontiers;
+    for (const TokenPromptBoundary& boundary : prompt.cache_boundaries) {
+        if (boundary.tokens > prompt.token_ids.size() || boundary.images > prompt.images.size()) {
+            throw std::invalid_argument("a cache boundary must be a prefix of the prompt");
+        }
+        frontiers.emplace_back(static_cast<std::uint32_t>(boundary.tokens));
+    }
+
+    auto prepared                     = std::make_unique<PreparedPromptData>();
+    PreparedPromptData& result        = *prepared;
+    result.output.enable_thinking     = prompt.starts_in_reasoning;
+    result.output.starts_in_reasoning = prompt.starts_in_reasoning;
+    if (prompt.images.empty()) {
+        result.token_ids = std::move(prompt.token_ids);
+        assign_text_positions(result);
+    } else {
+        if (!impl_->vision_enabled) {
+            throw std::invalid_argument("Vision is disabled for this Engine");
+        }
+        const fi::Processor processor(*impl_->tokenizer, impl_->chat_template, impl_->processor,
+                                      impl_->media_cache);
+        fi::ProcessedInput processed;
+        try {
+            processed = processor.process_tokens(std::move(prompt), control, impl_->max_context);
+        } catch (const fi::ProcessorError& error) { throw_processor_error(error); }
+        take_media_input(processed, result);
+        frontiers = std::move(processed.cache_boundaries);
+    }
+    // No rewrite checkpoint: the caller repeats what it was given, so the end of the prompt is
+    // the point to resume from and prefill needs no extra step before it.
+    result.identity.reusable = true;
+    result.context_cache     = models::frontend::prepare_context_cache(hints, frontiers, {}, {});
+    result.prepare.seconds   = std::chrono::duration<double>(Clock::now() - start).count();
+    result.sampling =
+        result.output.starts_in_reasoning ? impl_->sampling.thinking : impl_->sampling.non_thinking;
     return PreparedPrompt(std::move(prepared));
 }
 

@@ -26,6 +26,7 @@ enum class ProcessorErrorKind {
     BudgetExceeded,
     ContextLengthExceeded,
     InvalidMedia,
+    MissingMedia,
 };
 
 class ProcessorError final : public std::runtime_error {
@@ -113,6 +114,11 @@ public:
     process(std::vector<ChatMessage> messages, ChatRenderOptions render_options = {},
             const PreparationControl& control = {},
             std::size_t maximum_prompt_tokens = std::numeric_limits<std::size_t>::max()) const;
+
+    // The message fields of the result stay empty; cache_boundaries has the prompt's order.
+    ProcessedInput process_tokens(
+        TokenPrompt prompt, const PreparationControl& control = {},
+        std::size_t maximum_prompt_tokens = std::numeric_limits<std::size_t>::max()) const;
 
 private:
     const text::Tokenizer& tokenizer_;

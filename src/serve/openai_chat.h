@@ -28,9 +28,25 @@ struct OpenAIChatRequest {
     // timings_per_token controls only cumulative timing snapshots on streamed output chunks.
     bool timings_per_token = false;
     bool return_progress   = false;
+    // The choice that ends the reply also carries its generated tokens as token_ids.
+    bool return_token_ids = false;
 };
 
 OpenAIChatRequest parse_chat_completion_request(const RequestJson& body,
+                                                const RequestLimits& limits);
+
+// NInfer extension: a Chat Completion whose conversation the client has serialized in the
+// model's own format. "prompt" replaces "messages" and everything that describes how to render
+// them. It is an array, in order, of
+//   "text"                            tokenized by the server, each string on its own
+//   [1, 2, 3]                         tokens, such as the token_ids of an earlier reply
+//   {"type": "image", "id": "a", "width": 64, "height": 32,
+//    "pixels": {"shared_memory": "ninfer-x", "offset": 0}}
+//                                     raw RGB at the size the model sees. An id always stands for
+//                                     the same pixels; without them, error 409 missing_image says
+//                                     that they must be sent again
+//   {"type": "cache_boundary"}        the context state here is worth keeping
+OpenAIChatRequest parse_serialized_chat_request(const RequestJson& body,
                                                 const RequestLimits& limits);
 
 struct OpenAIChatResponseIdentity {
@@ -41,12 +57,14 @@ struct OpenAIChatResponseIdentity {
 
 OpenAIChatResponseIdentity make_openai_chat_response_identity(std::string model);
 std::string make_chat_completion_response(const OpenAIChatResponseIdentity& identity,
-                                          const GenerationOutcome& outcome);
+                                          const GenerationOutcome& outcome,
+                                          bool return_token_ids = false);
 
 class OpenAIChatStream {
 public:
     OpenAIChatStream(OpenAIChatResponseIdentity identity, bool include_usage,
-                     bool timings_per_token = false, bool return_progress = false);
+                     bool timings_per_token = false, bool return_progress = false,
+                     bool return_token_ids = false);
 
     std::string start();
     void note_start(const ninfer::GenerationStart& start);
@@ -75,6 +93,7 @@ private:
     bool include_usage_                     = false;
     bool timings_per_token_                 = false;
     bool return_progress_                   = false;
+    bool return_token_ids_                  = false;
     bool started_                           = false;
     bool admitted_                          = false;
     bool progress_started_                  = false;

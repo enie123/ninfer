@@ -63,6 +63,12 @@ RequestJson parse_json_body(const httplib::Request& request) {
 
 bool client_disconnected(const httplib::Request& request) { return request.is_connection_closed(); }
 
+bool is_loopback_address(std::string_view address) noexcept {
+    constexpr std::string_view mapped = "::ffff:";
+    if (address.starts_with(mapped)) { address.remove_prefix(mapped.size()); }
+    return address.starts_with("127.") || address == "::1";
+}
+
 void prepare_sse_response(httplib::Response& response) {
     response.set_header("Cache-Control", "no-cache");
     response.set_header("X-Accel-Buffering", "no");

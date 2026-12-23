@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -816,7 +817,107 @@ void parse_output_limit(const Json& body, const RequestLimits& limits, OpenAICha
     }
 }
 
+void parse_model(const Json& body, OpenAIChatRequest& output) {
+    if (!body.contains("model") || !body.at("model").is_string() ||
+        body.at("model").get<std::string>().empty()) {
+        bad_request("missing required field: model", "model");
+    }
+    output.model = body.at("model").get<std::string>();
+}
+
+std::uint64_t require_count(const Json& object, const char* key, std::uint64_t maximum,
+                            const std::string& param) {
+    if (!object.contains(key) || !object.at(key).is_number_unsigned() ||
+        object.at(key).get<std::uint64_t>() > maximum) {
+        bad_request(std::string(key) + " must be an integer from 0 to " + std::to_string(maximum),
+                    param);
+    }
+    return object.at(key).get<std::uint64_t>();
+}
+
+std::string require_string(const Json& object, const char* key, const std::string& param) {
+    if (!object.contains(key) || !object.at(key).is_string()) {
+        bad_request(std::string(key) + " must be a string", param);
+    }
+    return object.at(key).get<std::string>();
+}
+
+SerializedImage parse_serialized_image(const Json& value, const std::string& param) {
+    constexpr std::uint64_t kMaximumSide = 65'535;
+    SerializedImage image;
+    image.id = require_string(value, "id", param);
+    if (image.id.empty() || image.id.size() > 128) {
+        bad_request("id must have 1 to 128 bytes", param);
+    }
+    image.width  = static_cast<std::uint32_t>(require_count(value, "width", kMaximumSide, param));
+    image.height = static_cast<std::uint32_t>(require_count(value, "height", kMaximumSide, param));
+    if (value.contains("pixels") && !value.at("pixels").is_null()) {
+        const Json& pixels = value.at("pixels");
+        if (!pixels.is_object()) { bad_request("pixels must be an object", param); }
+        image.pixels = SharedPixels{
+            .object = require_string(pixels, "shared_memory", param),
+            .offset =
+                require_count(pixels, "offset", std::numeric_limits<std::int64_t>::max(), param),
+        };
+    }
+    return image;
+}
+
+SerializedPart parse_serialized_part(const Json& value, const std::string& param) {
+    if (value.is_string()) { return value.get<std::string>(); }
+    if (value.is_array()) {
+        std::vector<ninfer::TokenId> tokens;
+        tokens.reserve(value.size());
+        for (const Json& token : value) {
+            if (!token.is_number_unsigned() ||
+                token.get<std::uint64_t>() >
+                    static_cast<std::uint64_t>(std::numeric_limits<ninfer::TokenId>::max())) {
+                bad_request("tokens must be nonnegative integers", param);
+            }
+            tokens.push_back(static_cast<ninfer::TokenId>(token.get<std::uint64_t>()));
+        }
+        return tokens;
+    }
+    if (value.is_object()) {
+        const std::string type = require_string(value, "type", param);
+        if (type == "image") { return parse_serialized_image(value, param); }
+        if (type == "cache_boundary") { return SerializedCacheBoundary{}; }
+    }
+    bad_request("a prompt part must be a string, an array of tokens, an image or a cache_boundary",
+                param);
+}
+
+void parse_serialized_prompt(const Json& body, GenerationRequest& output) {
+    if (!body.contains("prompt") || !body.at("prompt").is_array() || body.at("prompt").empty()) {
+        bad_request("prompt must be a non-empty array", "prompt");
+    }
+    SerializedPrompt prompt;
+    const Json& parts = body.at("prompt");
+    prompt.parts.reserve(parts.size());
+    for (std::size_t index = 0; index < parts.size(); ++index) {
+        prompt.parts.push_back(
+            parse_serialized_part(parts.at(index), "prompt." + std::to_string(index)));
+    }
+    prompt.starts_in_reasoning = optional_bool(body, "starts_in_reasoning", false);
+    output.serialized_prompt   = std::move(prompt);
+}
+
 } // namespace
+
+OpenAIChatRequest parse_serialized_chat_request(const Json& body, const RequestLimits& limits) {
+    require_object(body, "request body must be a JSON object");
+    OpenAIChatRequest output;
+    parse_model(body, output);
+    parse_serialized_prompt(body, output.generation);
+    parse_stop(body, output.generation);
+    parse_sampling(body, output.generation);
+    parse_stream_options(body, output);
+    parse_response_observations(body, output);
+    parse_output_limit(body, limits, output);
+    parse_structured_outputs(body, output.generation);
+    output.return_token_ids = true;
+    return output;
+}
 
 OpenAIChatRequest parse_chat_completion_request(const Json& body, const RequestLimits& limits) {
     require_object(body, "request body must be a JSON object");
@@ -824,11 +925,7 @@ OpenAIChatRequest parse_chat_completion_request(const Json& body, const RequestL
     validate_compatibility_hints(body);
 
     OpenAIChatRequest output;
-    if (!body.contains("model") || !body.at("model").is_string() ||
-        body.at("model").get<std::string>().empty()) {
-        bad_request("missing required field: model", "model");
-    }
-    output.model = body.at("model").get<std::string>();
+    parse_model(body, output);
 
     const OpenAIPromptCachePolicy cache_policy = parse_openai_prompt_cache_policy(body);
 

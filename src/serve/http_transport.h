@@ -71,6 +71,7 @@ void render_and_write(SseTransport& transport, Render&& render) {
 
 RequestJson parse_json_body(const httplib::Request& request);
 [[nodiscard]] bool client_disconnected(const httplib::Request& request);
+[[nodiscard]] bool is_loopback_address(std::string_view address) noexcept;
 
 void prepare_sse_response(httplib::Response& response);
 void configure_http_server_socket(socket_t socket) noexcept;

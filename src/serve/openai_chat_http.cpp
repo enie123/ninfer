@@ -33,13 +33,39 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
         write_openai_error(res, exception.error());
         return;
     }
+    complete_chat(req, res, request, "openai_chat_completions");
+}
 
+void HttpServer::handle_serialized_chat(const httplib::Request& req, httplib::Response& res) {
+    OpenAIChatRequest request;
+    try {
+        RequestLimits limits;
+        limits.default_max_tokens = options_.launch.generation.max_tokens;
+        request                   = parse_serialized_chat_request(parse_json_body(req), limits);
+        validate_openai_model(request.model, public_model_id_);
+        if (request.generation.serialized_prompt->has_shared_pixels() &&
+            !is_loopback_address(req.remote_addr)) {
+            throw ApiException(
+                ApiError{.status  = 403,
+                         .message = "shared memory is only read for clients on this machine",
+                         .param   = "prompt",
+                         .code    = "shared_memory_not_local"});
+        }
+    } catch (const ApiException& exception) {
+        write_openai_error(res, exception.error());
+        return;
+    }
+    complete_chat(req, res, request, "serialized_chat");
+}
+
+void HttpServer::complete_chat(const httplib::Request& req, httplib::Response& res,
+                               const OpenAIChatRequest& request, const char* protocol) {
     const std::uint64_t req_id = ++request_seq_;
     RequestLogMetadata metadata{.http_request_id        = res.get_header_value("x-request-id"),
                                 .model                  = request.model,
                                 .stream                 = request.stream,
                                 .output_tokens_explicit = request.output_tokens_explicit};
-    observations_.preparing(req_id, "openai_chat_completions", metadata);
+    observations_.preparing(req_id, protocol, metadata);
     PreparedRequest prepared;
     try {
         ninfer::GenerationObservationOptions observation{
@@ -55,7 +81,7 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
             std::move(observation), [&req] { return client_disconnected(req); });
     } catch (const ApiException& exception) {
         record_request_rejected(make_request_rejection_log_context(
-            req_id, "openai_chat_completions", request.generation, metadata, exception.error()));
+            req_id, protocol, request.generation, metadata, exception.error()));
         write_openai_error(res, exception.error());
         return;
     } catch (const std::exception& exception) {
@@ -64,15 +90,15 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
         error.type    = "internal_error";
         error.message = exception.what();
         record_request_rejected(make_request_rejection_log_context(
-            req_id, "openai_chat_completions", request.generation, metadata, error));
+            req_id, protocol, request.generation, metadata, error));
         write_openai_error(res, error);
         return;
     }
 
     const OpenAIChatResponseIdentity identity = make_openai_chat_response_identity(request.model);
     metadata.response_id                      = identity.id;
-    auto lifecycle                            = begin_request(make_request_log_context(
-        req_id, "openai_chat_completions", request.generation, metadata, prepared));
+    auto lifecycle                            = begin_request(
+        make_request_log_context(req_id, protocol, request.generation, metadata, prepared));
 
     GenerationOutcome aggregate;
     try {
@@ -100,8 +126,9 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
     if (!request.stream) {
         lifecycle->done(aggregate);
         try {
-            set_owned_json_content(res, make_chat_completion_response(identity, aggregate),
-                                   prepared.lifetime);
+            set_owned_json_content(
+                res, make_chat_completion_response(identity, aggregate, request.return_token_ids),
+                prepared.lifetime);
         } catch (const std::exception& exception) {
             lifecycle->response_failure(make_internal_request_failure(
                 RequestFailurePhase::ResponseRender, exception.what()));
@@ -118,8 +145,9 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
         const bool return_progress   = request.return_progress;
         const bool timings_per_token = request.timings_per_token;
         auto stream                  = std::make_shared<HttpGenerationStream>(std::move(prepared));
-        auto encoder = std::make_shared<OpenAIChatStream>(identity, request.include_usage,
-                                                          timings_per_token, return_progress);
+        auto encoder =
+            std::make_shared<OpenAIChatStream>(identity, request.include_usage, timings_per_token,
+                                               return_progress, request.return_token_ids);
 
         prepare_sse_response(res);
         res.set_chunked_content_provider(

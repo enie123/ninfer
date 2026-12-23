@@ -1506,6 +1506,162 @@ int test_image_resize_rejection_policy() {
     return failures;
 }
 
+template <class Callable>
+std::optional<ninfer::RequestErrorKind> request_error_kind(Callable&& callable) {
+    try {
+        callable();
+    } catch (const ninfer::RequestError& error) { return error.kind(); }
+    return std::nullopt;
+}
+
+// The pixels of a PPM made by gradient_ppm() or block_ppm().
+std::vector<std::uint8_t> ppm_pixels(const std::vector<std::uint8_t>& ppm, std::size_t size) {
+    return {ppm.end() - static_cast<std::ptrdiff_t>(size), ppm.end()};
+}
+
+int test_token_prompt_matches_messages() {
+    const Frontend frontend = make_frontend(resources());
+    auto input              = image_text_input(gradient_ppm(), "look", "first.ppm");
+    auto second             = image_text_input(block_ppm(96, 64, 42), "again", "second.ppm");
+    input.messages.push_back(second.messages[0]);
+    const auto reference = frontend.prepare(input);
+    const auto& expected = FrontendFactory::inspect(reference);
+    int failures         = check(expected.vision_items.size() == 2, "reference lost an image");
+    if (failures != 0) { return failures; }
+
+    const auto first_span  = expected.vision_items[0].token_spans[0];
+    const auto second_span = expected.vision_items[1].token_spans[0];
+    ninfer::TokenPrompt prompt;
+    for (std::size_t index = 0; index < expected.token_ids.size(); ++index) {
+        if (expected.token_types[index] == 0) {
+            prompt.token_ids.push_back(expected.token_ids[index]);
+        }
+    }
+    const std::size_t before_second = second_span.begin - first_span.count;
+    prompt.images                   = {{.id           = "a",
+                                        .width        = 64,
+                                        .height       = 64,
+                                        .before_token = first_span.begin,
+                                        .rgb          = ppm_pixels(gradient_ppm(), 64 * 64 * 3)},
+                                       {.id           = "b",
+                                        .width        = 96,
+                                        .height       = 64,
+                                        .before_token = before_second,
+                                        .rgb          = ppm_pixels(block_ppm(96, 64, 42), 96 * 64 * 3)}};
+    prompt.cache_boundaries         = {{.tokens = first_span.begin, .images = 0},
+                                       {.tokens = first_span.begin, .images = 1},
+                                       {.tokens = before_second + 1, .images = 2}};
+    prompt.starts_in_reasoning      = true;
+
+    const auto same_input = [&](const ninfer::models::qwen::PreparedPromptData& actual) {
+        bool same =
+            actual.token_ids == expected.token_ids && actual.token_types == expected.token_types &&
+            actual.positions == expected.positions && actual.rope_delta == expected.rope_delta &&
+            actual.vision_items.size() == 2 && actual.media_payloads.size() == 2;
+        for (std::size_t index = 0; same && index < 2; ++index) {
+            const auto left  = actual.media_payloads[index]->span();
+            const auto right = expected.media_payloads[index]->span();
+            same =
+                std::ranges::equal(left, right) &&
+                actual.vision_items[index].patch_begin ==
+                    expected.vision_items[index].patch_begin &&
+                actual.vision_items[index].patch_count == expected.vision_items[index].patch_count;
+        }
+        return same;
+    };
+    const auto prepared = frontend.prepare_tokens(prompt);
+    const auto& actual  = FrontendFactory::inspect(prepared);
+    failures += check(same_input(actual), "a token prompt differs from the same messages");
+    failures += check(!actual.identity.rewrite_checkpoint && actual.identity.reusable,
+                      "a token prompt asks for a checkpoint before its end");
+    failures += check(prepared.summary().starts_in_reasoning &&
+                          frontend.sampling_for(prepared).temperature == 1.0F,
+                      "a token prompt lost its reasoning state");
+    const auto& opportunities = actual.context_cache.opportunities;
+    failures += check(!actual.context_cache.automatic_checkpoints && opportunities.size() == 3 &&
+                          opportunities[0].frontier == first_span.begin &&
+                          opportunities[1].frontier == first_span.begin + first_span.count &&
+                          opportunities[2].frontier == second_span.begin + second_span.count + 1,
+                      "cache boundaries of a token prompt are at the wrong tokens");
+    failures +=
+        check(actual.prepare.media_cache_misses == 2 &&
+                  actual.vision_items[0].content_digest != actual.vision_items[1].content_digest,
+              "images of a token prompt are not told apart by their ids");
+
+    auto without_pixels = prompt;
+    for (auto& image : without_pixels.images) { image.rgb.clear(); }
+    const auto repeated       = frontend.prepare_tokens(without_pixels);
+    const auto& repeated_data = FrontendFactory::inspect(repeated);
+    failures += check(same_input(repeated_data) && repeated_data.prepare.media_cache_hits == 2 &&
+                          repeated_data.prepare.media_bytes == 0 &&
+                          repeated_data.vision_items[0].content_digest ==
+                              actual.vision_items[0].content_digest,
+                      "prepared images were not found by their ids");
+
+    const Frontend fresh = make_frontend(resources());
+    failures += check(request_error_kind([&] { (void)fresh.prepare_tokens(without_pixels); }) ==
+                          ninfer::RequestErrorKind::MissingMedia,
+                      "missing pixels were not reported");
+    return failures;
+}
+
+int test_token_prompt_validation() {
+    using Kind              = ninfer::RequestErrorKind;
+    const Frontend frontend = make_frontend(resources());
+    const auto valid        = [] {
+        ninfer::TokenPrompt prompt;
+        prompt.token_ids = {0, 0, 0};
+        prompt.images    = {{.id           = "a",
+                             .width        = 64,
+                             .height       = 64,
+                             .before_token = 1,
+                             .rgb          = std::vector<std::uint8_t>(64 * 64 * 3)}};
+        return prompt;
+    };
+    const auto kind_of = [&](auto&& change) {
+        auto prompt = valid();
+        change(prompt);
+        return request_error_kind([&] { (void)frontend.prepare_tokens(std::move(prompt)); });
+    };
+    int failures = check(!kind_of([](auto&) {}), "a valid token prompt was rejected");
+    failures += check(
+        kind_of([](auto& prompt) { prompt.images[0].id.clear(); }) == Kind::InvalidMedia &&
+            kind_of([](auto& prompt) { prompt.images[0].width = 65; }) == Kind::InvalidMedia &&
+            kind_of([](auto& prompt) { prompt.images[0].height = 0; }) == Kind::InvalidMedia &&
+            kind_of([](auto& prompt) { prompt.images[0].rgb.pop_back(); }) == Kind::InvalidMedia &&
+            kind_of([](auto& prompt) { prompt.images[0].before_token = 3; }) == Kind::InvalidMedia,
+        "an invalid image of a token prompt was accepted");
+    failures += check(kind_of([](auto& prompt) {
+                          prompt.images[0].width = 96;
+                          prompt.images[0].rgb.clear();
+                      }) == Kind::InvalidMedia,
+                      "one id was accepted for images of two sizes");
+    const auto rejects_boundary = [&](ninfer::TokenPromptBoundary boundary) {
+        auto prompt             = valid();
+        prompt.cache_boundaries = {boundary};
+        return throws_invalid_argument([&] { (void)frontend.prepare_tokens(std::move(prompt)); });
+    };
+    failures += check(rejects_boundary({.tokens = 2, .images = 0}) &&
+                          rejects_boundary({.tokens = 0, .images = 1}) &&
+                          rejects_boundary({.tokens = 4, .images = 1}) &&
+                          rejects_boundary({.tokens = 1, .images = 2}),
+                      "a cache boundary that is no prefix was accepted");
+    failures += check(throws_invalid_argument([&] {
+                          const Frontend text = make_frontend(resources(), false);
+                          (void)text.prepare_tokens(valid());
+                      }),
+                      "an image was accepted without Vision");
+    ninfer::TokenPrompt text;
+    text.token_ids        = {0, 0};
+    text.cache_boundaries = {{.tokens = 1, .images = 0}};
+    const auto prepared   = make_frontend(resources(), false).prepare_tokens(text);
+    failures +=
+        check(prepared.summary().prompt_tokens == 2 &&
+                  FrontendFactory::inspect(prepared).context_cache.opportunities[0].frontier == 1,
+              "a token prompt without images was not prepared");
+    return failures;
+}
+
 int test_explicit_leading_instruction_cache_boundary() {
     const Frontend frontend           = make_frontend(resources(), false);
     constexpr std::string_view stable = "stable cache section.";
@@ -2904,6 +3060,8 @@ int main() {
     failures += test_media_token_ids_come_from_tokenizer();
     failures += test_template_media_contract();
     failures += test_image_resize_rejection_policy();
+    failures += test_token_prompt_matches_messages();
+    failures += test_token_prompt_validation();
     failures += test_explicit_leading_instruction_cache_boundary();
     failures += test_trimmed_source_cache_boundaries();
     failures += test_source_part_recovery_boundary();

@@ -298,6 +298,36 @@ ninfer::PromptInput to_prompt_input(const GenerationRequest& request,
     return input;
 }
 
+ninfer::TokenPrompt to_token_prompt(const SerializedPrompt& serialized,
+                                    const TextTokenizer& tokenize, const PixelReader& read_pixels) {
+    ninfer::TokenPrompt prompt;
+    prompt.starts_in_reasoning = serialized.starts_in_reasoning;
+    const auto append          = [&](const std::vector<ninfer::TokenId>& tokens) {
+        prompt.token_ids.insert(prompt.token_ids.end(), tokens.begin(), tokens.end());
+    };
+    for (const SerializedPart& part : serialized.parts) {
+        if (const auto* text = std::get_if<std::string>(&part)) {
+            append(tokenize(*text));
+        } else if (const auto* tokens = std::get_if<std::vector<ninfer::TokenId>>(&part)) {
+            append(*tokens);
+        } else if (const auto* image = std::get_if<SerializedImage>(&part)) {
+            ninfer::TokenPromptImage input{.id           = image->id,
+                                           .width        = image->width,
+                                           .height       = image->height,
+                                           .before_token = prompt.token_ids.size()};
+            if (image->pixels) {
+                const std::size_t size = static_cast<std::size_t>(image->width) * image->height * 3;
+                input.rgb              = read_pixels(*image->pixels, size);
+            }
+            prompt.images.push_back(std::move(input));
+        } else {
+            prompt.cache_boundaries.push_back(
+                {.tokens = prompt.token_ids.size(), .images = prompt.images.size()});
+        }
+    }
+    return prompt;
+}
+
 ninfer::RequestOptions to_request_options(const GenerationRequest& request,
                                           const product::ServeOptions& server,
                                           bool allow_prefix_reuse) {

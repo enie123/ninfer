@@ -191,6 +191,27 @@ private:
     PreprocessStats stats_;
 };
 
+void write_image_patches(const media::decode::Image& image,
+                         models::frontend::PreparedMediaPayload& payload,
+                         const PreparationControl& control) {
+    std::size_t cursor = 0;
+    const std::vector<const media::decode::Image*> frames{&image, &image};
+    for (int block_y = 0; block_y < image.height / kFactor; ++block_y) {
+        models::frontend::check_preparation_control(control);
+        for (int block_x = 0; block_x < image.width / kFactor; ++block_x) {
+            for (int merge_y = 0; merge_y < kMerge; ++merge_y) {
+                for (int merge_x = 0; merge_x < kMerge; ++merge_x) {
+                    append_patch(frames, block_y * kMerge + merge_y, block_x * kMerge + merge_x,
+                                 payload.mutable_span(), cursor);
+                }
+            }
+        }
+    }
+    if (cursor != payload.patch_elements) {
+        throw std::logic_error("Vision patch writer left a short payload");
+    }
+}
+
 Prepared prepare_image(std::span<const std::uint8_t> bytes, const ProcessorOptions& options,
                        const media::decode::Policy& policy,
                        models::frontend::MediaPreprocessCache& cache,
@@ -210,20 +231,7 @@ Prepared prepare_image(std::span<const std::uint8_t> bytes, const ProcessorOptio
     const std::size_t elements = static_cast<std::size_t>(gh) * gw * kPatchFeatures;
     out.payload = cache.allocate_payload(elements / kPatchFeatures, kPatchFeatures, control);
     models::frontend::resize_bicubic(image, size.h, size.w, control);
-    std::size_t cursor = 0;
-    const std::vector<const media::decode::Image*> frames{&image, &image};
-    for (int block_y = 0; block_y < gh / kMerge; ++block_y) {
-        models::frontend::check_preparation_control(control);
-        for (int block_x = 0; block_x < gw / kMerge; ++block_x) {
-            for (int merge_y = 0; merge_y < kMerge; ++merge_y) {
-                for (int merge_x = 0; merge_x < kMerge; ++merge_x) {
-                    append_patch(frames, block_y * kMerge + merge_y, block_x * kMerge + merge_x,
-                                 out.payload->mutable_span(), cursor);
-                }
-            }
-        }
-    }
-    if (cursor != elements) { throw std::logic_error("Vision patch writer left a short payload"); }
+    write_image_patches(image, *out.payload, control);
     return out;
 }
 
@@ -641,6 +649,114 @@ void enforce_media_resource_limits(const PreprocessStats& stats, const Processor
     }
 }
 
+struct CollectedMedia {
+    std::vector<models::frontend::VisionItem> items;
+    std::vector<std::shared_ptr<const models::frontend::PreparedMediaPayload>> payloads;
+};
+
+// Waits for every started build, also after an error: builders refer to the caller's frame.
+CollectedMedia collect_media(std::span<const models::frontend::PendingMedia> pending_items,
+                             std::exception_ptr preparation_error,
+                             std::atomic<bool>& stop_preparation,
+                             const models::frontend::MediaPreprocessCache& cache,
+                             const ProcessorOptions& options, const PreparationControl& control,
+                             PreprocessStats& stats) {
+    CollectedMedia output;
+    output.items.reserve(pending_items.size());
+    output.payloads.reserve(pending_items.size());
+    models::frontend::MediaCacheRequestStats cache_stats;
+    std::size_t patch_cursor = 0;
+    for (const models::frontend::PendingMedia& pending : pending_items) {
+        models::frontend::PreparedMedia media;
+        try {
+            media = cache.await(pending, preparation_error ? PreparationControl{} : control,
+                                cache_stats);
+        } catch (...) {
+            if (!preparation_error) {
+                preparation_error = std::current_exception();
+                stop_preparation.store(true, std::memory_order_relaxed);
+            }
+            models::frontend::MediaCacheRequestStats discarded;
+            try {
+                (void)cache.await(pending, {}, discarded);
+            } catch (...) {}
+            continue;
+        }
+        if (preparation_error) { continue; }
+        if (!media.payload || media.payload->patch_elements % kPatchFeatures != 0) {
+            preparation_error = std::make_exception_ptr(
+                std::logic_error("preprocessed patch buffer is not row aligned"));
+            stop_preparation.store(true, std::memory_order_relaxed);
+            continue;
+        }
+        models::frontend::VisionItem item = media.item;
+        item.patch_begin                  = patch_cursor;
+        item.patch_count                  = media.payload->patch_elements / kPatchFeatures;
+        patch_cursor += item.patch_count;
+        try {
+            PreprocessStats item_stats;
+            add_budget(item_stats, item);
+            enforce_media_item_resource_limits(item_stats);
+            add_budget(stats, item);
+            enforce_media_resource_limits(stats, options);
+        } catch (...) {
+            preparation_error = std::current_exception();
+            stop_preparation.store(true, std::memory_order_relaxed);
+            continue;
+        }
+        stats.patch_bytes += media.payload->patch_elements * sizeof(std::uint16_t);
+        output.items.push_back(std::move(item));
+        output.payloads.push_back(std::move(media.payload));
+    }
+    if (preparation_error) {
+        try {
+            std::rethrow_exception(preparation_error);
+        } catch (const media::decode::Error& error) { throw_decode_error(error); }
+    }
+    if (patch_cursor != stats.raw_patches) {
+        throw std::logic_error("preprocessed patch count does not match processor budget");
+    }
+    stats.media_cache_hits              = cache_stats.hits;
+    stats.media_cache_misses            = cache_stats.misses;
+    stats.media_singleflight_waits      = cache_stats.singleflight_waits;
+    stats.built_patch_bytes             = cache_stats.built_patch_bytes;
+    stats.reused_patch_bytes            = cache_stats.reused_patch_bytes;
+    stats.media_preprocess_work_seconds = cache_stats.build_seconds;
+    return output;
+}
+
+models::frontend::VisionItem token_image_item(const TokenPromptImage& image,
+                                              const ProcessorOptions& options) {
+    if (image.id.empty()) {
+        throw ProcessorError(ProcessorErrorKind::InvalidMedia, "a prompt image needs an id");
+    }
+    const auto reject = [&](const std::string& reason) {
+        throw ProcessorError(ProcessorErrorKind::InvalidMedia, "image " + image.id + " " + reason);
+    };
+    constexpr std::uint32_t kLimit = std::numeric_limits<int>::max();
+    if (image.width == 0 || image.height == 0 || image.width > kLimit || image.height > kLimit) {
+        reject("has no valid size");
+    }
+    const int width  = static_cast<int>(image.width);
+    const int height = static_cast<int>(image.height);
+    const Size size =
+        smart_resize_image(height, width, options.image_min_pixels, options.image_max_pixels);
+    if (size.w != width || size.h != height) {
+        reject("must have a size that preprocessing keeps: " + std::to_string(size.w) + "x" +
+               std::to_string(size.h) + " instead of " + std::to_string(width) + "x" +
+               std::to_string(height));
+    }
+    if (!image.rgb.empty() &&
+        image.rgb.size() != static_cast<std::size_t>(image.width) * image.height * 3) {
+        reject("does not have width x height x 3 bytes of pixels");
+    }
+    models::frontend::VisionItem item;
+    item.modality       = models::frontend::Modality::Image;
+    item.grid           = {1, height / kPatch, width / kPatch};
+    item.content_digest = models::frontend::sha256("ninfer image id:" + image.id);
+    return item;
+}
+
 void assign_positions(ProcessedInput& output,
                       std::span<const EncodedChat::MediaTokenRun> media_runs) {
     const std::size_t length = output.input_ids.size();
@@ -957,8 +1073,6 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
         for (const ChatPart* part : parts) { enforce_image_resize_policy(*part, options_, policy); }
     } catch (const media::decode::Error& error) { throw_decode_error(error); }
     ProcessedInput output;
-    std::vector<models::frontend::VisionItem> items;
-    items.reserve(parts.size());
     PreprocessStats stats;
     stats.media_items      = parts.size();
     stats.media_bytes      = media_bytes;
@@ -1001,65 +1115,16 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
             break;
         }
     }
-    models::frontend::MediaCacheRequestStats cache_stats;
-    std::size_t patch_cursor = 0;
-    for (models::frontend::PendingMedia& pending : pending_items) {
-        models::frontend::PreparedMedia media;
-        try {
-            media = media_cache_->await(pending, preparation_error ? PreparationControl{} : control,
-                                        cache_stats);
-        } catch (...) {
-            if (!preparation_error) {
-                preparation_error = std::current_exception();
-                stop_preparation.store(true, std::memory_order_relaxed);
-            }
-            models::frontend::MediaCacheRequestStats discarded;
-            try {
-                (void)media_cache_->await(pending, {}, discarded);
-            } catch (...) {}
-            continue;
-        }
-        if (preparation_error) { continue; }
-        if (!media.payload || media.payload->patch_elements % kPatchFeatures != 0) {
-            preparation_error = std::make_exception_ptr(
-                std::logic_error("preprocessed patch buffer is not row aligned"));
-            stop_preparation.store(true, std::memory_order_relaxed);
-            continue;
-        }
-        models::frontend::VisionItem item = media.item;
-        item.patch_begin                  = patch_cursor;
-        item.patch_count                  = media.payload->patch_elements / kPatchFeatures;
-        patch_cursor += item.patch_count;
-        try {
-            PreprocessStats item_stats;
-            add_budget(item_stats, item);
-            enforce_media_item_resource_limits(item_stats);
-            add_budget(stats, item);
-            enforce_media_resource_limits(stats, options_);
-        } catch (...) {
-            preparation_error = std::current_exception();
-            stop_preparation.store(true, std::memory_order_relaxed);
-            continue;
-        }
-        stats.patch_bytes += media.payload->patch_elements * sizeof(std::uint16_t);
-        items.push_back(std::move(item));
-        output.media_payloads.push_back(std::move(media.payload));
-    }
+    CollectedMedia media = collect_media(pending_items, preparation_error, stop_preparation,
+                                         *media_cache_, options_, control, stats);
     for (ChatPart* part : parts) { std::vector<std::uint8_t>().swap(part->media.bytes); }
-    if (preparation_error) {
-        try {
-            std::rethrow_exception(preparation_error);
-        } catch (const media::decode::Error& error) { throw_decode_error(error); }
-    }
-    if (patch_cursor != stats.raw_patches || output.media_payloads.size() != items.size()) {
-        throw std::logic_error("preprocessed patch count does not match processor budget");
-    }
+    output.media_payloads = std::move(media.payloads);
     const double media_preprocess_seconds =
         std::chrono::duration<double>(Clock::now() - media_phase_started).count();
     request_permit.reset();
 
     models::frontend::check_preparation_control(control);
-    rendered                    = expand_placeholders(std::move(rendered), items);
+    rendered                    = expand_placeholders(std::move(rendered), media.items);
     const auto tokenize_started = Clock::now();
     EncodedChat encoded         = encode_rendered_chat(tokenizer_, rendered, encode_limit);
     stats.tokenize_seconds +=
@@ -1080,15 +1145,152 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
     stats.prompt_tokens         = output.input_ids.size();
     enforce_media_resource_limits(stats, options_);
 
-    stats.media_cache_hits              = cache_stats.hits;
-    stats.media_cache_misses            = cache_stats.misses;
-    stats.media_singleflight_waits      = cache_stats.singleflight_waits;
-    stats.built_patch_bytes             = cache_stats.built_patch_bytes;
-    stats.reused_patch_bytes            = cache_stats.reused_patch_bytes;
-    stats.media_preprocess_seconds      = media_preprocess_seconds;
-    stats.media_preprocess_work_seconds = cache_stats.build_seconds;
-    output.vision_items                 = std::move(items);
+    stats.media_preprocess_seconds = media_preprocess_seconds;
+    output.vision_items            = std::move(media.items);
     assign_positions(output, encoded.media_token_runs);
+    models::frontend::check_preparation_control(control);
+    output.stats = stats;
+    return output;
+}
+
+ProcessedInput Processor::process_tokens(TokenPrompt prompt, const PreparationControl& control,
+                                         std::size_t maximum_prompt_tokens) const {
+    models::frontend::check_preparation_control(control);
+    const auto media_phase_started = Clock::now();
+    std::vector<models::frontend::VisionItem> expected;
+    expected.reserve(prompt.images.size());
+    PreprocessStats budget;
+    PreprocessStats stats;
+    stats.media_items = prompt.images.size();
+    for (const TokenPromptImage& image : prompt.images) {
+        expected.push_back(token_image_item(image, options_));
+        PreprocessStats item_stats;
+        add_budget(item_stats, expected.back());
+        enforce_media_item_resource_limits(item_stats);
+        add_budget(budget, expected.back());
+        stats.media_bytes += image.rgb.size();
+    }
+    enforce_media_resource_limits(budget, options_);
+    stats.prompt_tokens = prompt.token_ids.size() + budget.vision_tokens;
+    if (stats.prompt_tokens > maximum_prompt_tokens) {
+        throw ProcessorError(ProcessorErrorKind::ContextLengthExceeded,
+                             runtime::context_length_error_message(stats.prompt_tokens,
+                                                                   maximum_prompt_tokens, true));
+    }
+
+    ProcessedInput output;
+    std::vector<EncodedChat::MediaTokenRun> runs;
+    runs.reserve(prompt.images.size());
+    output.input_ids.reserve(stats.prompt_tokens);
+    const int image_pad = media_token_id(tokenizer_, kImagePad);
+    std::size_t copied  = 0;
+    const auto copy_to  = [&](std::size_t end) {
+        output.input_ids.insert(output.input_ids.end(),
+                                prompt.token_ids.begin() + static_cast<std::ptrdiff_t>(copied),
+                                prompt.token_ids.begin() + static_cast<std::ptrdiff_t>(end));
+        copied = end;
+    };
+    for (std::size_t index = 0; index < prompt.images.size(); ++index) {
+        const TokenPromptImage& image = prompt.images[index];
+        if (image.before_token < copied || image.before_token >= prompt.token_ids.size()) {
+            throw ProcessorError(ProcessorErrorKind::InvalidMedia,
+                                 "images must be in prompt order, each before one of the tokens");
+        }
+        copy_to(image.before_token);
+        const models::frontend::VisionGrid& grid = expected[index].grid;
+        const std::size_t count =
+            static_cast<std::size_t>(grid.height / kMerge) * (grid.width / kMerge);
+        runs.push_back(EncodedChat::MediaTokenRun{
+            .tokens = models::frontend::TokenSpan{.begin = output.input_ids.size(), .count = count},
+            .modality   = models::frontend::Modality::Image,
+            .item_index = index,
+        });
+        output.input_ids.insert(output.input_ids.end(), count, image_pad);
+    }
+    copy_to(prompt.token_ids.size());
+    for (const TokenPromptBoundary& boundary : prompt.cache_boundaries) {
+        const auto& images = prompt.images;
+        if (boundary.images > images.size() ||
+            (boundary.images > 0 && images[boundary.images - 1].before_token > boundary.tokens) ||
+            (boundary.images < images.size() &&
+             images[boundary.images].before_token < boundary.tokens)) {
+            throw std::invalid_argument("a cache boundary must be a prefix of the prompt");
+        }
+        std::size_t frontier = boundary.tokens;
+        for (std::size_t index = 0; index < boundary.images; ++index) {
+            frontier += runs[index].tokens.count;
+        }
+        output.cache_boundaries.emplace_back(static_cast<std::uint32_t>(frontier));
+    }
+
+    std::vector<models::frontend::PendingMedia> pending_items(prompt.images.size());
+    const auto key_of = [&](std::size_t index) {
+        return models::frontend::MediaCacheKey{.digest   = expected[index].content_digest,
+                                               .modality = models::frontend::Modality::Image};
+    };
+    // Look up what must already be here first, so that a missing image starts no work.
+    std::string missing;
+    for (std::size_t index = 0; index < prompt.images.size(); ++index) {
+        if (!prompt.images[index].rgb.empty()) { continue; }
+        if (auto ready = media_cache_->find_ready(key_of(index))) {
+            pending_items[index] = std::move(*ready);
+        } else {
+            missing += (missing.empty() ? "" : ", ") + prompt.images[index].id;
+        }
+    }
+    if (!missing.empty()) {
+        throw ProcessorError(ProcessorErrorKind::MissingMedia,
+                             "pixels are needed for these images: " + missing);
+    }
+    models::frontend::MediaPreparationPermit request_permit =
+        media_cache_->acquire_request(control);
+    std::atomic<bool> stop_preparation{false};
+    const PreparationControl worker_control{
+        .deadline     = control.deadline,
+        .cancellation = CancellationView(
+            [&stop_preparation] { return stop_preparation.load(std::memory_order_relaxed); }),
+    };
+    std::exception_ptr preparation_error;
+    std::size_t started = 0;
+    try {
+        for (; started < prompt.images.size(); ++started) {
+            TokenPromptImage& image = prompt.images[started];
+            if (image.rgb.empty()) { continue; }
+            auto pixels = std::make_shared<const media::decode::Image>(
+                static_cast<int>(image.width), static_cast<int>(image.height),
+                std::move(image.rgb));
+            pending_items[started] = media_cache_->begin_prepare(
+                key_of(started), worker_control,
+                [this, pixels = std::move(pixels), item = expected[started], &worker_control] {
+                    const std::size_t patches =
+                        static_cast<std::size_t>(item.grid.height) * item.grid.width;
+                    auto payload =
+                        media_cache_->allocate_payload(patches, kPatchFeatures, worker_control);
+                    write_image_patches(*pixels, *payload, worker_control);
+                    return models::frontend::PreparedMedia{item, std::move(payload)};
+                });
+        }
+    } catch (...) {
+        preparation_error = std::current_exception();
+        stop_preparation.store(true, std::memory_order_relaxed);
+    }
+    CollectedMedia media = collect_media(std::span(pending_items).first(started), preparation_error,
+                                         stop_preparation, *media_cache_, options_, control, stats);
+    request_permit.reset();
+    for (std::size_t index = 0; index < expected.size(); ++index) {
+        const models::frontend::VisionGrid& held = media.items[index].grid;
+        if (held.height != expected[index].grid.height ||
+            held.width != expected[index].grid.width) {
+            throw ProcessorError(ProcessorErrorKind::InvalidMedia,
+                                 "image id " + prompt.images[index].id +
+                                     " already names an image of another size");
+        }
+    }
+    stats.media_preprocess_seconds =
+        std::chrono::duration<double>(Clock::now() - media_phase_started).count();
+    output.media_payloads = std::move(media.payloads);
+    output.vision_items   = std::move(media.items);
+    assign_positions(output, runs);
     models::frontend::check_preparation_control(control);
     output.stats = stats;
     return output;

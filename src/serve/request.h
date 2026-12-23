@@ -18,6 +18,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 namespace ninfer::serve {
@@ -175,10 +176,51 @@ requested_reasoning_effort_name(RequestedReasoningEffort effort) noexcept {
     return {};
 }
 
+// Pixels in a POSIX shared memory object that a client on this machine has filled.
+struct SharedPixels {
+    std::string object;
+    std::size_t offset = 0;
+};
+
+struct SerializedImage {
+    std::string id;
+    std::uint32_t width  = 0;
+    std::uint32_t height = 0;
+    std::optional<SharedPixels> pixels;
+};
+
+struct SerializedCacheBoundary {};
+
+// Each text piece is tokenized on its own, so the tokens of a history do not depend on what
+// follows it.
+using SerializedPart = std::variant<std::string, std::vector<ninfer::TokenId>, SerializedImage,
+                                    SerializedCacheBoundary>;
+
+// A conversation that the client has serialized in the model's own format.
+struct SerializedPrompt {
+    std::vector<SerializedPart> parts;
+    bool starts_in_reasoning = false;
+
+    [[nodiscard]] std::size_t image_count() const noexcept {
+        return static_cast<std::size_t>(
+            std::count_if(parts.begin(), parts.end(), [](const auto& part) {
+                return std::holds_alternative<SerializedImage>(part);
+            }));
+    }
+
+    [[nodiscard]] bool has_shared_pixels() const noexcept {
+        return std::any_of(parts.begin(), parts.end(), [](const auto& part) {
+            const auto* image = std::get_if<SerializedImage>(&part);
+            return image != nullptr && image->pixels.has_value();
+        });
+    }
+};
+
 struct GenerationRequest {
     std::optional<OutputConstraint> constraint;
     std::string constraint_param;
     std::vector<ChatTurn> messages;
+    std::optional<SerializedPrompt> serialized_prompt; // replaces messages
     std::vector<ToolDefinition> tools;
     std::size_t tool_name_max_length = 64;
     ToolChoice tool_choice;
@@ -210,7 +252,7 @@ struct GenerationRequest {
     }
 
     [[nodiscard]] std::size_t media_item_count() const noexcept {
-        std::size_t count = 0;
+        std::size_t count = serialized_prompt ? serialized_prompt->image_count() : 0;
         for (const ChatTurn& message : messages) {
             for (const ContentPart& part : message.content) {
                 if (part.kind == ContentKind::Image || part.kind == ContentKind::Video) { ++count; }
