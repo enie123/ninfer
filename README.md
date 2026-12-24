@@ -1,5 +1,19 @@
 # NInfer
 
+> **This is a fork of [Neroued/ninfer](https://github.com/Neroued/ninfer) for
+> [FlashCUA on one RTX 5090](https://github.com/enie123/FlashCUA)**, which lets Qwen4-35B-A3B
+> operate a desktop. What it adds:
+>
+> - **[`POST /v1/chat/serialized`](docs/serving.md#serialized-chat)**, a route for clients that
+>   repeat a long history of screenshots in every request. The client writes the prompt itself, names
+>   images that the server already holds, and passes new pixels through shared memory. With
+>   FlashCUA this cut the time outside the GPU from 34 to 7 ms per turn at 1280×736.
+> - **A thinking limit for each request** on that route (`thinking_budget`).
+> - **Less waiting on every route:** stream events are sent without delay, and image buffers are not
+>   cleared before they are filled.
+>
+> The other routes keep their behavior. Everything else is the work of the original project.
+
 > Native C++/CUDA inference for selected models on RTX 5090 and DGX Spark.
 
 NInfer runs text and image/video generation through a local CLI or OpenAI- and
