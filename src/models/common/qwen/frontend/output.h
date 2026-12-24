@@ -23,6 +23,7 @@ public:
     models::frontend::OutputResources text;
     std::shared_ptr<const models::frontend::ReasoningFormat> normal;
     std::shared_ptr<const models::frontend::ReasoningFormat> constrained;
+    std::shared_ptr<const std::vector<TokenId>> close_tokens;
 };
 
 models::frontend::OutputSession create_output_session(

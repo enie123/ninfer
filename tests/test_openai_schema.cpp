@@ -983,7 +983,7 @@ int test_stream_observations() {
 int test_serialized_prompt() {
     const Json body = Json::parse(R"({"model":"qwen","stream":true,"max_tokens":9,"top_k":20,
         "starts_in_reasoning":true,"structured_outputs":{"grammar":"root ::= \"a\""},
-        "prompt":["ab",{"type":"cache_boundary"},[7,8],
+        "thinking_budget":400,"prompt":["ab",{"type":"cache_boundary"},[7,8],
           {"type":"image","id":"x","width":64,"height":32,
            "pixels":{"shared_memory":"ninfer-t","offset":5}},
           {"type":"cache_boundary"},"c",{"type":"image","id":"y","width":32,"height":32},"d"]})");
@@ -992,8 +992,26 @@ int test_serialized_prompt() {
     int failures = check(request.stream && request.return_token_ids && generation.max_tokens == 9 &&
                              generation.sampling.top_k == 20 && generation.constraint.has_value() &&
                              generation.media_item_count() == 2 &&
-                             generation.serialized_prompt->has_shared_pixels(),
+                             generation.serialized_prompt->has_shared_pixels() &&
+                             generation.thinking_budget == 400,
                          "serialized request lost a field");
+    const auto thinking = to_request_options(generation, {}, true).execution.thinking;
+    failures += check(thinking.budget == 400 && !thinking.guidance,
+                      "a serialized prompt must end its thought without words of the server");
+    for (const Json& value : {Json(), Json("400"), Json(-1), Json(1.5)}) {
+        Json changed              = body;
+        changed["thinking_budget"] = value;
+        if (value.is_null()) {
+            failures += check(!parse_serialized_chat_request(changed, limits())
+                                   .generation.thinking_budget.has_value(),
+                              "a null thinking_budget must leave the server's default");
+        } else {
+            failures += check(api_error([&] {
+                                  (void)parse_serialized_chat_request(changed, limits());
+                              }).param == "thinking_budget",
+                              "an invalid thinking_budget was accepted");
+        }
+    }
     std::size_t bytes = 0;
     const auto prompt = to_token_prompt(
         *generation.serialized_prompt,

@@ -339,6 +339,8 @@ ninfer::RequestOptions to_request_options(const GenerationRequest& request,
     options.execution.thinking.budget         = request.thinking_budget
                                                     ? request.thinking_budget
                                                     : server.launch.generation.thinking_budget;
+    // A client that writes the prompt itself gets no words from the server in it.
+    options.execution.thinking.guidance = !request.serialized_prompt;
     options.execution.sampling          = resolve_sampling_overrides(request.sampling, server);
     options.output.raw                  = false;
     options.output.tool_name_max_length = static_cast<std::uint32_t>(request.tool_name_max_length);

@@ -18,6 +18,8 @@ OutputResources::OutputResources(const models::frontend::TextResources& resource
                  ? constrained
                  : std::make_shared<const models::frontend::ReasoningFormat>(
                        std::string(kThinkClose), control, true);
+    close_tokens = std::make_shared<const std::vector<TokenId>>(
+        resources.tokenizer->encode(reasoning_close(protocol)));
 }
 
 models::frontend::OutputSession create_output_session(
@@ -94,7 +96,11 @@ models::frontend::OutputSession create_output_session(
             tools->initialize_continuation(prompt.continuation_content);
         decoder = std::move(tools);
     }
-    const auto reasoning = matcher ? resources.constrained : resources.normal;
+    auto reasoning = matcher ? resources.constrained : resources.normal;
+    if (thinking.budget && !thinking.guidance) {
+        reasoning = std::make_shared<const models::frontend::ReasoningFormat>(
+            reasoning->close, resources.close_tokens, reasoning->strip_content_leading);
+    }
     return models::frontend::OutputSession(
         {.tokenizer           = resources.text.tokenizer,
          .reasoning           = reasoning,

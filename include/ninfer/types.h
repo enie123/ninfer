@@ -256,6 +256,9 @@ struct ThinkingControlOptions {
     // Omitted means unlimited. Injected target-control tokens consume the total output budget but
     // not this model-origin budget.
     std::optional<std::uint32_t> budget;
+    // At the budget, say in the model's own words that time is short before closing the phase.
+    // Without it only the closing marker is inserted.
+    bool guidance = true;
 };
 
 struct ExecutionOptions {

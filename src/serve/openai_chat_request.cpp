@@ -900,6 +900,11 @@ void parse_serialized_prompt(const Json& body, GenerationRequest& output) {
     }
     prompt.starts_in_reasoning = optional_bool(body, "starts_in_reasoning", false);
     output.serialized_prompt   = std::move(prompt);
+    if (body.contains("thinking_budget") && !body.at("thinking_budget").is_null()) {
+        output.thinking_budget = static_cast<std::uint32_t>(
+            require_count(body, "thinking_budget", std::numeric_limits<std::uint32_t>::max(),
+                          "thinking_budget"));
+    }
 }
 
 } // namespace

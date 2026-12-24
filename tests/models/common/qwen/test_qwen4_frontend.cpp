@@ -645,6 +645,17 @@ int test_streaming(const qwen::Frontend& frontend, const text::Tokenizer& tokeni
                   channel_text(feed_text(budget, "answer"), OutputChannel::Content) == "answer",
               "Qwen4 forced close did not finish the reasoning channel");
 
+    auto unguided = frontend.make_output_session(prompt, {}, {}, {.budget = 1, .guidance = false});
+    (void)feed_text(unguided, "x");
+    const auto marker = unguided.pending_control_tokens();
+    const std::vector<TokenId> bare(marker.begin(), marker.end());
+    failures += check(bare == close_ids, "Qwen4 unguided close is more than its marker");
+    (void)unguided.preview_control(bare, 512);
+    failures += check(
+        channel_text(unguided.commit_preview(), OutputChannel::Reasoning).empty() &&
+            channel_text(feed_text(unguided, "answer"), OutputChannel::Content) == "answer",
+        "Qwen4 unguided close did not finish the reasoning channel");
+
     const auto tool_prompt = frontend.prepare(tool_history());
     const std::string call = "<tool_call>\n<function=lookup>\n</function>\n</tool_call>";
     for (bool constrained : {false, true}) {
