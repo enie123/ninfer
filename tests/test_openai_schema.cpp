@@ -998,7 +998,7 @@ int test_serialized_prompt() {
     const auto thinking = to_request_options(generation, {}, true).execution.thinking;
     failures += check(thinking.budget == 400 && !thinking.guidance,
                       "a serialized prompt must end its thought without words of the server");
-    for (const Json& value : {Json(), Json("400"), Json(-1), Json(1.5)}) {
+    for (const Json& value : {Json(), Json("400"), Json(-1), Json(0), Json(1.5)}) {
         Json changed              = body;
         changed["thinking_budget"] = value;
         if (value.is_null()) {
@@ -1011,6 +1011,15 @@ int test_serialized_prompt() {
                               }).param == "thinking_budget",
                               "an invalid thinking_budget was accepted");
         }
+    }
+    for (const auto& [key, value] :
+         {std::pair{"response_format", R"({"type":"json_object"})"},
+          std::pair{"logit_bias", R"({"5":1})"}, std::pair{"repetition_penalty", "1.1"}}) {
+        Json changed = body;
+        changed[key] = Json::parse(value);
+        failures += check(
+            api_error([&] { (void)parse_serialized_chat_request(changed, limits()); }).param == key,
+            "an unsupported output control was ignored");
     }
     std::size_t bytes = 0;
     const auto prompt = to_token_prompt(

@@ -4,6 +4,7 @@
 #include "models/common/frontend/prompt.h"
 #include "ninfer/types.h"
 
+#include <limits>
 #include <memory>
 
 namespace ninfer::models::glm5next {
@@ -38,7 +39,9 @@ public:
                                              const PreparationControl& control = {}) const;
     [[nodiscard]] PreparedPrompt prepare_tokens(std::vector<TokenId> tokens,
                                                 bool allow_prefix_identity = true) const;
-    [[nodiscard]] std::vector<TokenId> tokenize_text(std::string_view text) const;
+    [[nodiscard]] std::vector<TokenId>
+    tokenize_text(std::string_view text,
+                  std::size_t max_tokens = std::numeric_limits<std::size_t>::max()) const;
     [[nodiscard]] ModelSamplingDefaults sampling_defaults() const noexcept;
     [[nodiscard]] MediaCacheSummary media_cache_summary() const;
     [[nodiscard]] std::shared_ptr<const void> identity() const noexcept;

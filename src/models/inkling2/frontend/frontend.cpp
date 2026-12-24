@@ -268,8 +268,9 @@ PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> tokens,
     return PreparedPrompt(std::move(data));
 }
 
-std::vector<TokenId> Frontend::tokenize_text(std::string_view text) const {
-    return impl_->tokenizer->encode(text);
+std::vector<TokenId> Frontend::tokenize_text(std::string_view text,
+                                             std::size_t max_tokens) const {
+    return impl_->tokenizer->encode(text, {.max_tokens = max_tokens});
 }
 
 models::frontend::OutputSession

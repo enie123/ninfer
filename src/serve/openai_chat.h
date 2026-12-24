@@ -46,6 +46,7 @@ OpenAIChatRequest parse_chat_completion_request(const RequestJson& body,
 //                                     the same pixels; without them, error 409 missing_image says
 //                                     that they must be sent again
 //   {"type": "cache_boundary"}        the context state here is worth keeping
+// docs/serving.md describes the other fields.
 OpenAIChatRequest parse_serialized_chat_request(const RequestJson& body,
                                                 const RequestLimits& limits);
 

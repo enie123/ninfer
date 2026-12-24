@@ -904,6 +904,9 @@ void parse_serialized_prompt(const Json& body, GenerationRequest& output) {
         output.thinking_budget = static_cast<std::uint32_t>(
             require_count(body, "thinking_budget", std::numeric_limits<std::uint32_t>::max(),
                           "thinking_budget"));
+        if (*output.thinking_budget == 0) {
+            bad_request("thinking_budget must be positive", "thinking_budget");
+        }
     }
 }
 
@@ -911,6 +914,12 @@ void parse_serialized_prompt(const Json& body, GenerationRequest& output) {
 
 OpenAIChatRequest parse_serialized_chat_request(const Json& body, const RequestLimits& limits) {
     require_object(body, "request body must be a JSON object");
+    validate_standard_output_controls(body);
+    validate_compatibility_hints(body);
+    if (body.contains("response_format") && !body.at("response_format").is_null()) {
+        bad_request("response_format is not supported here; use structured_outputs",
+                    "response_format");
+    }
     OpenAIChatRequest output;
     parse_model(body, output);
     parse_serialized_prompt(body, output.generation);

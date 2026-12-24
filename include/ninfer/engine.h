@@ -2,6 +2,7 @@
 
 #include "ninfer/types.h"
 
+#include <limits>
 #include <chrono>
 #include <memory>
 #include <string_view>
@@ -92,7 +93,10 @@ public:
                                                 const PreparationControl& control = {}) const;
 
     // Artifact-tokenizer raw-text encoding. No chat template or implicit special token is added.
-    [[nodiscard]] std::vector<TokenId> tokenize_text(std::string_view text) const;
+    // Encoding stops after max_tokens.
+    [[nodiscard]] std::vector<TokenId>
+    tokenize_text(std::string_view text,
+                  std::size_t max_tokens = std::numeric_limits<std::size_t>::max()) const;
 
     // Returns log p(tokens[i] | tokens[0..i)) for i in [first_target,tokens.size()).
     [[nodiscard]] std::vector<float> score_tokens(std::vector<TokenId> tokens,

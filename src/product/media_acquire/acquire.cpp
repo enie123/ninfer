@@ -385,7 +385,8 @@ std::vector<std::uint8_t> read_shared_memory(const std::string& object, std::siz
         }
     };
 
-    const Descriptor file{::shm_open(("/" + object).c_str(), O_RDONLY, 0)};
+    // O_NONBLOCK: opening a FIFO of that name must not wait for a writer.
+    const Descriptor file{::shm_open(("/" + object).c_str(), O_RDONLY | O_NONBLOCK, 0)};
     struct stat status{};
     if (file.value < 0 || ::fstat(file.value, &status) != 0 || !S_ISREG(status.st_mode) ||
         status.st_uid != ::geteuid()) {

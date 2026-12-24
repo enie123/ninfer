@@ -4,6 +4,7 @@
 #include "models/common/frontend/prompt.h"
 #include "models/common/frontend/output_session.h"
 
+#include <limits>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -57,7 +58,9 @@ public:
                                                 bool allow_prefix_identity = true) const;
     [[nodiscard]] PreparedPrompt prepare_tokens(TokenPrompt prompt,
                                                 const PreparationControl& control = {}) const;
-    [[nodiscard]] std::vector<TokenId> tokenize_text(std::string_view text) const;
+    [[nodiscard]] std::vector<TokenId>
+    tokenize_text(std::string_view text,
+                  std::size_t max_tokens = std::numeric_limits<std::size_t>::max()) const;
     [[nodiscard]] MediaCacheSummary media_cache_summary() const;
     [[nodiscard]] models::frontend::OutputSession
     make_output_session(const PreparedPrompt& prompt, const StopPolicy& caller_stop,

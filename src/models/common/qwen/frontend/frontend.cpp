@@ -555,9 +555,10 @@ PreparedPrompt Frontend::prepare_tokens(TokenPrompt prompt,
     return PreparedPrompt(std::move(prepared));
 }
 
-std::vector<TokenId> Frontend::tokenize_text(std::string_view text) const {
+std::vector<TokenId> Frontend::tokenize_text(std::string_view text,
+                                             std::size_t max_tokens) const {
     if (impl_ == nullptr) { throw std::logic_error("frontend is empty"); }
-    return impl_->tokenizer->encode(text);
+    return impl_->tokenizer->encode(text, {.max_tokens = max_tokens});
 }
 
 models::frontend::OutputSession

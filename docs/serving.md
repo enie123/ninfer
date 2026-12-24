@@ -56,6 +56,7 @@ See [thinking options](cli.md#thinking-and-sampling) before copying model-specif
 | `GET /v1/models` | configured OpenAI model alias and effective `max_model_len` |
 | `GET /v1/models/{id}` | lookup of the configured alias and effective `max_model_len` |
 | `POST /v1/chat/completions` | OpenAI-style chat generation |
+| `POST /v1/chat/serialized` | chat generation from a prompt that the client has [serialized itself](#serialized-chat) |
 | `POST /v1/responses` | OpenAI Responses Core generation, state, typed Items, and SSE |
 | `POST /v1/responses/input_tokens` | Responses prompt-token count without generation |
 | `GET /v1/responses/{id}` | retrieve a locally stored terminal Response |
@@ -71,7 +72,7 @@ saturation does not make the Engine unavailable. The endpoint remains unauthenti
 Every OpenAI-compatible response carries a unique `x-request-id` header, including streaming and
 error responses. Anthropic endpoints use their separate `request-id` contract.
 
-All three generation SSE endpoints emit the standard `: keep-alive` comment after five seconds
+All generation SSE endpoints emit the standard `: keep-alive` comment after five seconds
 without a protocol event. The comment is transport-only: SSE clients ignore it, and it does not
 change generated text, event ordering, usage, stored Responses, or request logs. On Linux, accepted
 connections also use TCP keepalive and a 15-second `TCP_USER_TIMEOUT`; together with the heartbeat,
@@ -79,6 +80,34 @@ a dead or unacknowledging peer is normally cancelled within about 20 seconds, in
 request is waiting or prefilling. A peer whose TCP stack remains connected and acknowledges data
 cannot be distinguished from a reading application; proxies must close their upstream NInfer
 connection when the downstream client disappears.
+
+### Serialized chat
+
+`POST /v1/chat/serialized` is an NInfer extension for clients that repeat a long conversation with
+many images in every request. The client writes the conversation in the model's own format. `prompt`
+replaces `messages`, tools and template options. It is an array of these parts, in order:
+
+| Part | Meaning |
+|---|---|
+| `"text"` | Text, tokenized on its own. Control-token spellings are control tokens here |
+| `[1, 2, 3]` | Token IDs, such as the `token_ids` of an earlier reply |
+| `{"type":"image","id":"a","width":64,"height":32}` | An image that the server already holds |
+| the same with `"pixels":{"shared_memory":"ninfer-x","offset":0}` | An image with its pixels: raw RGB at the size that the model sees |
+| `{"type":"cache_boundary"}` | The context state here is worth keeping |
+
+- `starts_in_reasoning` says that the prompt ends inside a thought. `thinking_budget` is a positive
+  limit for that thought.
+- `structured_outputs`, sampling, stop, output limit and stream fields work as in Chat Completions.
+  `response_format` is refused.
+- The reply is a Chat Completion or its stream. The final choice also has `token_ids`.
+- Images need a model with the Qwen Vision frontend.
+- An image that is no longer cached returns HTTP 409 `missing_image`. Send its pixels then. In one
+  request, every part that uses a new ID needs `pixels`.
+- Pixels come from a POSIX shared memory object named `ninfer-[A-Za-z0-9_-]+` that belongs to the
+  server's user. Only clients on the same machine may use it. Others get HTTP 403
+  `shared_memory_not_local`. A proxy or tunnel on this machine makes its remote clients look local.
+- **Choose image IDs that cannot be guessed.** They are shared by all clients: whoever names an ID
+  and its size can ask about that image. Set `--api-key` when other machines can reach the server.
 
 ## OpenAI Chat Completions
 
@@ -345,7 +374,8 @@ special tokens cannot be overridden through kwargs.
 `--thinking-budget N` sets a positive default thinking-token cap for requests that start
 in thinking mode. Non-thinking requests receive no cap. It may coexist with `--no-thinking`
 because requests can explicitly enable thinking. Anthropic
-`thinking:{"type":"enabled","budget_tokens":N}` overrides this default for that request.
+`thinking:{"type":"enabled","budget_tokens":N}` and `thinking_budget` in `/v1/chat/serialized`
+override this default for that request.
 
 Add `--thinking-budget 512` to the startup command to cap model-origin thinking at 512
 tokens for every thinking-enabled request.
@@ -353,7 +383,8 @@ tokens for every thinking-enabled request.
 At the cap boundary, Engine first honors a natural thinking close, stop condition, cancellation, or
 total output/context limit. If thinking remains open, it commits the model's closing suffix to the
 same sequence without sampling and continues normal content or tool-call generation. Qwen inserts
-early-close guidance plus `</think>` and streams the guidance as reasoning; GLM inserts `</think>`;
+early-close guidance plus `</think>` and streams the guidance as reasoning, except in
+`/v1/chat/serialized`, where it inserts `</think>` only; GLM inserts `</think>`;
 Inkling-2-Mini inserts `<|end_message|><|message_model|><|content_text|>` (or
 `<|end_message|><|message_model|>` when a tool call is required).
 Inserted tokens count in completion usage and the request's `max_tokens`/`max_output_tokens` budget. If the effective output
@@ -475,7 +506,8 @@ and decoded image/video sizes. These request limits are separate from the bounde
 window selected by `--vision-memory-budget`.
 
 Media cache misses run as independent decode → resize → BF16-pack tasks on a bounded host worker
-pool. Prepared payloads are keyed by SHA-256 of the acquired bytes plus modality, so repeated media
+pool. Prepared payloads are keyed by SHA-256 of the acquired bytes plus modality (by the client's
+image ID and size in `/v1/chat/serialized`), so repeated media
 in later requests reuses the exact immutable BF16 patch input; concurrent identical misses use one
 single-flight build. `--media-cache-capacity` bounds LRU-retained payloads, while
 `--media-live-capacity` bounds every cache-, request-, or runtime-referenced payload. Cache eviction does

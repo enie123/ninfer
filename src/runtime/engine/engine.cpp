@@ -346,10 +346,11 @@ PreparedPrompt Engine::prepare_tokens(TokenPrompt prompt, const PreparationContr
     return PreparedPrompt(std::move(prepared));
 }
 
-std::vector<TokenId> Engine::tokenize_text(std::string_view text) const {
+std::vector<TokenId> Engine::tokenize_text(std::string_view text, std::size_t max_tokens) const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    return std::visit([&](const auto& instance) { return instance->frontend.tokenize_text(text); },
-                      impl_->active);
+    return std::visit(
+        [&](const auto& instance) { return instance->frontend.tokenize_text(text, max_tokens); },
+        impl_->active);
 }
 
 std::vector<float> Engine::score_tokens(std::vector<TokenId> tokens, std::uint32_t first_target) {

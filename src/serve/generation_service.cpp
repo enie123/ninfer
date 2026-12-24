@@ -268,8 +268,8 @@ throw_request_error(const ninfer::RequestError& exception,
 std::vector<std::uint8_t> acquire_pixels(const SharedPixels& pixels, std::size_t size,
                                          std::size_t& remaining_bytes) {
     if (size > remaining_bytes) {
-        throw_request_error(ninfer::RequestError(RequestErrorKind::MediaBudgetExceeded,
-                                                 "request media exceeds aggregate byte limit"));
+        throw ninfer::RequestError(RequestErrorKind::MediaBudgetExceeded,
+                                   "request media exceeds aggregate byte limit");
     }
     remaining_bytes -= size;
     return ninfer::product::media_acquire::read_shared_memory(pixels.object, pixels.offset, size);
@@ -423,7 +423,8 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
     const bool request_has_media = request.media_item_count() != 0;
     if (request_has_media && !options_.launch.engine.enable_vision) {
         const std::invalid_argument error("Vision is disabled for this server");
-        throw_invalid_input(error, "vision_disabled");
+        throw_invalid_input(error, "vision_disabled",
+                            request.serialized_prompt ? "prompt" : "messages");
     }
     prepared.lifetime = acquire_request_lifetime(deadline_policy);
 
@@ -442,9 +443,16 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
         };
         ninfer::PreparedPrompt prompt;
         if (request.serialized_prompt) {
-            ninfer::TokenPrompt input = to_token_prompt(
+            // One token more than fits is enough to refuse the prompt.
+            std::size_t remaining_tokens = std::size_t{options_.launch.engine.max_context} + 1;
+            ninfer::TokenPrompt input    = to_token_prompt(
                 *request.serialized_prompt,
-                [&](std::string_view text) { return engine_->tokenize_text(text); },
+                [&](std::string_view text) {
+                    check_preparation_control(prepared.lifetime->deadline, is_cancelled);
+                    auto tokens = engine_->tokenize_text(text, remaining_tokens);
+                    remaining_tokens -= tokens.size();
+                    return tokens;
+                },
                 [&](const SharedPixels& pixels, std::size_t size) {
                     return acquire_pixels(pixels, size, remaining_media_bytes);
                 });
